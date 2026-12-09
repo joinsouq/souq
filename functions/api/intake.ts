@@ -148,6 +148,9 @@ export const onRequest: PagesFunction<Record<string, string>> = async ({ request
     });
   }
 
+  // Ping Viktor in #souq-pipeline about every new submission (card and folder links only).
+  await enqueue(env, waitUntil, { kind: "newSubmission", taskGid: task.gid, company, choice: form.choice, cardUrl: task.url, folderId: folderId || undefined });
+
   // Qualified office hours: the founder's next move is to pick a time.
   if (officeHours?.qualified) await setWaitingOn(task.gid, "Founder").catch((e) => console.error("waiting-on update failed", e));
 

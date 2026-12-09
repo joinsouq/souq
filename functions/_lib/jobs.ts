@@ -10,7 +10,7 @@
 import { comment, getTask, askClaude } from "./services.js";
 import { loadSkill, runUnderwriting } from "./underwrite.js";
 import { runCoverSheet } from "./coversheet.js";
-import { askViktor } from "./viktor.js";
+import { askViktor, announceSubmission } from "./viktor.js";
 
 export type Job =
   | {
@@ -24,7 +24,8 @@ export type Job =
     }
   | { kind: "quickLook"; taskGid: string; applicationText: string }
   | { kind: "underwrite"; taskGid: string; clientFolder: string; docsFolder: string; company: string }
-  | { kind: "askViktor"; taskGid: string; storyGid: string };
+  | { kind: "askViktor"; taskGid: string; storyGid: string }
+  | { kind: "newSubmission"; taskGid: string; company: string; choice: string; cardUrl: string; folderId?: string };
 
 type JobQueue = { send(body: Job): Promise<unknown> };
 
@@ -58,6 +59,9 @@ export async function runJob(job: Job): Promise<void> {
         console.error("askViktor failed", e);
         await comment(job.taskGid, "Couldn't send this to Viktor (Slack error). Ask him in #souq-pipeline instead.").catch(() => {});
       });
+    case "newSubmission":
+      // The card is already in Asana, so a Slack failure is only logged.
+      return announceSubmission(job).catch((e) => console.error("submission ping failed", e));
   }
 }
 

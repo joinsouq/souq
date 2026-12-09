@@ -3,6 +3,9 @@
 // Drive folder. Viktor does the work in Slack and posts his answer back on
 // the card through his own Asana connection.
 //
+// Every new submission from the website is also posted there, tagging Viktor,
+// so he (and the team in the channel) hears about it the moment it lands.
+//
 // Runs in the souq-jobs Worker (needs SLACK_WEBHOOK_URL). VIKTOR_SLACK_ID
 // overrides Viktor's Slack member ID if the app is ever reinstalled.
 
@@ -39,4 +42,15 @@ export async function askViktor(job: { taskGid: string; storyGid: string }) {
       `\n\nRead the card and the client folder, do what ${esc(who.split(" ")[0])} asked, then post your answer as a comment on the Asana card and a short summary in this thread.`,
   );
   await comment(job.taskGid, `${SENT}. He'll reply on this card and in the Slack thread.`);
+}
+
+/** New website submission: one message in #souq-pipeline, tagging Viktor. No figures in Slack. */
+export async function announceSubmission(job: { taskGid: string; company: string; choice: string; cardUrl: string; folderId?: string }) {
+  const viktor = process.env.VIKTOR_SLACK_ID || VIKTOR_DEFAULT_ID;
+  await postToSlack(
+    `<@${viktor}> New submission from the website: *${esc(job.company)}* (${esc(job.choice)})\n` +
+      slackLink(job.cardUrl, "Asana card") +
+      (job.folderId ? ` · ${slackLink(folderUrl(job.folderId), "Client folder in Drive")}` : "") +
+      `\n\nRead the application in the client folder and reply in this thread with a short summary of who they are and what they're asking for.`,
+  );
 }

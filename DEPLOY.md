@@ -118,6 +118,8 @@ The logs should show `job start` and `job done` for each queued job. Delete the 
 
 Each underwriting draft is posted to #souq-pipeline with its verdict, the Doc link and the Asana card. Reply in that message's thread and tag @Viktor to talk through or edit the draft.
 
+Every new submission from the website (everything except community sign-ups) is posted there too, tagging Viktor, with the Asana card and the client's Drive folder. Anyone in the channel sees it; turn on notifications for #souq-pipeline to get the ping yourself.
+
 Comments on Asana cards work too: write `@viktor` in a comment on any Customer Pipeline card and it's posted to #souq-pipeline, tagging Viktor, with the card and the client's Drive folder. Viktor answers in the thread and posts his answer back on the card. The card gets a "Sent to Viktor" comment so you know it went through.
 
 1. In Souq's Slack, create a **private** channel called `#souq-pipeline` (the drafts are need-to-know).
