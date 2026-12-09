@@ -42,6 +42,18 @@ const RAZI = {
   portraitHoverScale: 0.98,
 };
 
+const AMNA = {
+  name: "Amna Khalid",
+  role: "Chief of Staff",
+  programs: [],
+  img: "team/cutout-amna.webp",
+  objectPosition: "center 30%",
+  portraitScale: 1,
+  portraitOffsetY: "0px",
+  portraitHoverScale: 1.05,
+  initials: "AK",
+};
+
 const KAREEM = {
   name: "Kareem Elgendy",
   role: "Growth",
@@ -90,6 +102,6 @@ const UMER = {
   initials: "UK",
 };
 
-export const OPERATING_TEAM = [AHMAD, SAFEER, BATHOOL, RAZI, UMER, KAREEM, YASER, LAUREN];
+export const OPERATING_TEAM = [AHMAD, SAFEER, BATHOOL, RAZI, AMNA, UMER, KAREEM, YASER, LAUREN];
 
 export const CAPITAL_TEAM = [SAFEER, AHMAD, RAZI, BATHOOL];
