@@ -371,5 +371,17 @@ button.dd-ball:hover { border-color: var(--dd-line); background: var(--dd-raise)
 .dd-mail .dd-actions { margin-top: .55rem; flex-wrap: wrap; gap: .5rem .9rem; }
 .dd-mail .dd-sort { max-width: 16rem; }
 .dd-ontrack .dd-mails { margin-top: .8rem; }
+.dd-mailgroup { margin-bottom: 1.8rem; }
+.dd-mailgroup h2 { display: flex; align-items: center; gap: .5rem; margin-bottom: .6rem; font-size: 1.05rem; font-weight: 600; }
+.dd-mailgroup > .dd-small { margin: -.35rem 0 .7rem; }
+.dd-why { padding: .05rem .45rem; border: 1px solid var(--dd-line); border-radius: 999px; color: var(--dd-muted); font-style: normal; font-size: 11.5px; }
+.dd-mail-quiet .dd-mail-subject { font-size: .92rem; color: var(--dd-muted); }
+.dd-mail-quiet { gap: .1rem; }
+.dd-ontrack .dd-mail-quiet strong { min-width: 0; }
+.dd-mail-links { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem 1rem; margin-top: .2rem; font-size: 13px; }
+.dd-ontrack .dd-mail-links .dd-link { display: inline; width: auto; padding: 0; border: 0; background: none; font-size: inherit; color: var(--dd-muted); text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
+.dd-ontrack .dd-mail-links .dd-link:hover { background: none; color: var(--dd-text); }
+.dd-mail-links .dd-sort { max-width: 14rem; }
+.dd-ontrack > .dd-small { margin-top: .6rem; }
 .dd-mails-tight { gap: .5rem; }
 .dd-mails-tight .dd-mail { padding: .7rem .8rem; border-radius: 10px; background: var(--dd-bg); }

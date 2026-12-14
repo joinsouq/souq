@@ -454,7 +454,8 @@ function Today({ deals, me, mine, onOpen, onFlip, onDraft, onAdd, onSee }: {
 
 type MailThread = {
   id: string; mailbox: string; subject: string | null; from_name: string | null; from_email: string | null; snippet: string | null;
-  last_at: string | null; last_from_me: boolean; messages: number; guess: "deal" | "not" | null; guess_company: string | null; guess_why: string | null;
+  last_at: string | null; last_from_me: boolean; messages: number; guess: "deal" | "existing" | "not" | null; guess_company: string | null; guess_why: string | null;
+  guess_deal_id?: string | null; place?: "reply" | "waiting" | "hidden"; hidden_why?: string | null;
 };
 type Seed = { thread: MailThread; company: string };
 
@@ -479,11 +480,12 @@ function ConnectMail({ mail }: { mail: MailStatus }) {
       <h1>{mail.reconnect ? "Gmail needs connecting again" : "Bring your deal emails in"}</h1>
       <p className="dd-muted">{mail.reconnect ? "Google asked for the connection to be renewed. Your linked emails are still here." : "Connect your Gmail and the desk keeps up with your inbox for you."}</p>
       <ul>
-        <li><strong>Finds deals in your inbox.</strong> Emails from a deal's contact attach to that deal on their own. New ones wait in this tab for you to add or dismiss.</li>
+        <li><strong>Finds deals in your inbox.</strong> Emails from a deal's contact attach to that deal on their own. Anything else a person wrote to you waits in this tab, sorted by whether it needs your reply.</li>
+        <li><strong>Leaves the noise out.</strong> Newsletters, receipts, security notices and daily reports never show up here.</li>
         <li><strong>Keeps "whose move" honest.</strong> When they reply, the deal flips to "We owe a reply". When you answer, it flips back.</li>
         <li><strong>Saves drafts, never sends.</strong> A drafted reply lands in your Gmail drafts, on the right thread, for you to send.</li>
         <li><strong>This tab is private to you.</strong> The team only sees an email once it's linked to a deal, and then only who it's with, the subject and a one-line preview.</li>
-        <li><strong>What leaves the desk.</strong> For emails that don't match a deal, the sender, subject and preview line go to Claude to judge whether it looks like a deal. Message bodies are never stored or sent.</li>
+        <li><strong>What leaves the desk.</strong> For emails that don't match a deal, the sender, subject and preview line go to Claude, along with the names of the companies on the desk, to judge whether it's about a deal and needs a reply. Message bodies are never stored or sent.</li>
       </ul>
       {mail.ready
         ? <a className="dd-btn dd-btn-primary" href="/api/admin/gmail/start">{mail.reconnect ? "Reconnect Gmail" : "Connect Gmail"}</a>
@@ -512,55 +514,104 @@ function Inbox({ mail, deals, checking, onCheck, onAdd, onChanged, onFail }: {
     drop(t.id);
     try { await api(`threads/${t.id}/ignore`, "POST", {}); onChanged(); } catch (e) { onFail(e); load(); }
   }
+  async function mute(t: MailThread) {
+    setThreads((all) => (all || []).filter((x) => x.from_email !== t.from_email));
+    try { await api(`threads/${t.id}/mute`, "POST", {}); onChanged(); } catch (e) { onFail(e); load(); }
+  }
   async function link(t: MailThread, dealId: string) {
     setLinking(null);
     try { await api(`threads/${t.id}/deal`, "POST", { deal_id: dealId }); await load(); onChanged(dealId); } catch (e) { onFail(e); }
   }
 
-  const likely = (threads || []).filter((t) => t.guess !== "not");
-  const unlikely = (threads || []).filter((t) => t.guess === "not");
+  const all = threads || [];
+  const reply = all.filter((t) => (t.place || "reply") === "reply");
+  const waiting = all.filter((t) => t.place === "waiting");
+  const hidden = all.filter((t) => t.place === "hidden");
   const openDeals = deals.filter(isOpen).sort((a, b) => a.company.localeCompare(b.company));
 
-  const row = (t: MailThread) => (
-    <li key={t.id} className="dd-mail">
-      <div className="dd-mail-top">
-        <strong>{t.from_name || t.from_email}</strong>
-        {t.from_name && <span className="dd-muted">{t.from_email}</span>}
-        {t.guess === "deal" && <em className="dd-new">Looks like a deal</em>}
-        <span className="dd-mail-when dd-muted">{ago(t.last_at)}{t.messages > 1 ? ` · ${t.messages} messages` : ""}</span>
-      </div>
-      <p className="dd-mail-subject">{t.subject || "(no subject)"}</p>
-      {t.snippet && <p className="dd-mail-snippet dd-muted">{t.last_from_me ? "You: " : ""}{t.snippet}</p>}
-      <div className="dd-actions">
-        <button type="button" className="dd-btn dd-btn-primary" onClick={() => onAdd({ thread: t, company: companyFrom(t) })}>Add as a deal</button>
-        {linking === t.id ? (
-          <select className="dd-input dd-sort" autoFocus aria-label="Link to which deal" defaultValue="" onChange={(e) => e.target.value && link(t, e.target.value)} onBlur={() => setLinking(null)}>
-            <option value="" disabled>Choose the deal…</option>
-            {openDeals.map((d) => <option key={d.id} value={d.id}>{d.company}</option>)}
-          </select>
-        ) : <button type="button" className="dd-btn" onClick={() => setLinking(t.id)} disabled={!openDeals.length}>Link to a deal</button>}
-        <button type="button" className="dd-link" onClick={() => ignore(t)}>Not a deal</button>
-        <a className="dd-link" href={gmailLink(t)} target="_blank" rel="noreferrer">Open in Gmail</a>
-      </div>
-    </li>
-  );
+  const row = (t: MailThread) => {
+    // Claude's pick of the deal this belongs to, when it's still an open one.
+    const suggested = t.guess === "existing" ? openDeals.find((d) => d.id === t.guess_deal_id) : undefined;
+    // What's kept out of the way gets one slim row: who, why it's hidden, the subject, and plain links.
+    if (t.place === "hidden") return (
+      <li key={t.id} className="dd-mail dd-mail-quiet">
+        <div className="dd-mail-top">
+          <strong>{t.from_name || t.from_email}</strong>
+          {t.hidden_why && <em className="dd-why">{t.hidden_why}</em>}
+          <span className="dd-mail-when dd-muted">{ago(t.last_at)}</span>
+        </div>
+        <p className="dd-mail-subject">{t.subject || "(no subject)"}</p>
+        <div className="dd-mail-links">
+          <button type="button" className="dd-link" onClick={() => onAdd({ thread: t, company: companyFrom(t) })}>Add as a deal</button>
+          {linking === t.id ? (
+            <select className="dd-input dd-sort" autoFocus aria-label="Link to which deal" defaultValue="" onChange={(e) => e.target.value && link(t, e.target.value)} onBlur={() => setLinking(null)}>
+              <option value="" disabled>Choose the deal…</option>
+              {openDeals.map((d) => <option key={d.id} value={d.id}>{d.company}</option>)}
+            </select>
+          ) : openDeals.length > 0 && <button type="button" className="dd-link" onClick={() => setLinking(t.id)}>Link to a deal</button>}
+          {t.from_email && <button type="button" className="dd-link" title={`Never show email from ${t.from_email} here`} onClick={() => mute(t)}>Hide this sender</button>}
+          <a className="dd-link" href={gmailLink(t)} target="_blank" rel="noreferrer">Open in Gmail</a>
+        </div>
+      </li>
+    );
+    return (
+      <li key={t.id} className="dd-mail">
+        <div className="dd-mail-top">
+          <strong>{t.from_name || t.from_email}</strong>
+          {t.from_name && <span className="dd-muted">{t.from_email}</span>}
+          {suggested ? <em className="dd-new">About {suggested.company}</em> : t.guess === "deal" ? <em className="dd-new">Looks like a new deal</em> : null}
+          <span className="dd-mail-when dd-muted">{ago(t.last_at)}{t.messages > 1 ? ` · ${t.messages} messages` : ""}</span>
+        </div>
+        <p className="dd-mail-subject">{t.subject || "(no subject)"}</p>
+        {t.snippet && <p className="dd-mail-snippet dd-muted">{t.last_from_me ? "You: " : ""}{t.snippet}</p>}
+        <div className="dd-actions">
+          {suggested && <button type="button" className="dd-btn dd-btn-primary" onClick={() => link(t, suggested.id)}>Link to {suggested.company}</button>}
+          <button type="button" className={`dd-btn${suggested ? "" : " dd-btn-primary"}`} onClick={() => onAdd({ thread: t, company: companyFrom(t) })}>Add as a deal</button>
+          {linking === t.id ? (
+            <select className="dd-input dd-sort" autoFocus aria-label="Link to which deal" defaultValue="" onChange={(e) => e.target.value && link(t, e.target.value)} onBlur={() => setLinking(null)}>
+              <option value="" disabled>Choose the deal…</option>
+              {openDeals.map((d) => <option key={d.id} value={d.id}>{d.company}</option>)}
+            </select>
+          ) : <button type="button" className="dd-btn" onClick={() => setLinking(t.id)} disabled={!openDeals.length}>{suggested ? "Another deal" : "Link to a deal"}</button>}
+          <button type="button" className="dd-link" onClick={() => ignore(t)}>Not a deal</button>
+          {t.from_email && <button type="button" className="dd-link" title={`Never show email from ${t.from_email} here`} onClick={() => mute(t)}>Hide this sender</button>}
+          <a className="dd-link" href={gmailLink(t)} target="_blank" rel="noreferrer">Open in Gmail</a>
+        </div>
+      </li>
+    );
+  };
 
   return (
     <>
       <section className="dd-hero">
         <div>
           <h1>Your inbox</h1>
-          <p className="dd-muted">Emails from people who aren't on a deal yet. Only you see this list. {mail.synced_at ? `Checked ${ago(mail.synced_at)}.` : "Not checked yet."}</p>
+          <p className="dd-muted">Emails people wrote to you that aren't on a deal yet. Newsletters, receipts and reports are left out. Only you see this list. {mail.synced_at ? `Checked ${ago(mail.synced_at)}.` : "Not checked yet."}</p>
         </div>
         <button type="button" className="dd-btn" onClick={onCheck} disabled={checking}>{checking ? "Checking your email…" : "Check email now"}</button>
       </section>
       {threads === null && <p className="dd-muted dd-empty">Loading…</p>}
-      {threads && threads.length === 0 && <div className="dd-empty"><p>Nothing waiting.</p><p className="dd-muted">Every recent email is either on a deal or dismissed.</p></div>}
-      {likely.length > 0 && <ul className="dd-mails">{likely.map(row)}</ul>}
-      {unlikely.length > 0 && (
+      {threads && reply.length === 0 && waiting.length === 0 && (
+        <div className="dd-empty"><p>You're caught up.</p><p className="dd-muted">Nobody is waiting on a reply from you, and every deal email is on its deal.</p></div>
+      )}
+      {reply.length > 0 && (
+        <section className="dd-mailgroup">
+          <h2>Needs your reply <span className="dd-group-n">{reply.length}</span></h2>
+          <ul className="dd-mails">{reply.map(row)}</ul>
+        </section>
+      )}
+      {waiting.length > 0 && (
+        <section className="dd-mailgroup">
+          <h2>Waiting on them <span className="dd-group-n">{waiting.length}</span></h2>
+          <p className="dd-muted dd-small">You wrote last, or there's nothing to answer.</p>
+          <ul className="dd-mails">{waiting.map(row)}</ul>
+        </section>
+      )}
+      {hidden.length > 0 && (
         <details className="dd-ontrack">
-          <summary>Probably not deals <span className="dd-group-n">{unlikely.length}</span></summary>
-          <ul className="dd-mails">{unlikely.map(row)}</ul>
+          <summary>Kept out of your way <span className="dd-group-n">{hidden.length}</span></summary>
+          <p className="dd-muted dd-small">Reports, mail you're only copied on, and emails that aren't about a deal. Nothing here counts toward the Inbox badge.</p>
+          <ul className="dd-mails dd-mails-tight">{hidden.map(row)}</ul>
         </details>
       )}
     </>
@@ -789,16 +840,17 @@ function Desk({ me, onSignedOut, theme, onTheme }: { me: Me; onSignedOut: () => 
   const checkMail = useCallback(async (quiet: boolean) => {
     if (!quiet) setChecking(true);
     try {
-      let queued = 0, linked = 0, moved = 0;
+      let queued = 0, linked = 0, moved = 0, waitingOn = 0;
       // A long backlog comes in batches; a few rounds catches most of it.
       for (let round = 0; round < 4; round++) {
         const r = await api<{ queued: number; linked: number; moved: number; more: boolean; mail: MailStatus }>("gmail/sync", "POST", {});
         queued += r.queued; linked += r.linked; moved += r.moved;
         setMail(r.mail);
+        waitingOn = r.mail.inbox;
         if (!r.more) break;
       }
       if (linked || moved) await load();
-      const said = [queued && `${queued} new in your inbox`, linked && `${linked} linked to deals`, moved && `${moved} ${moved === 1 ? "deal" : "deals"} updated`].filter(Boolean).join(", ");
+      const said = [queued > 0 && waitingOn > 0 && `${waitingOn} waiting on your reply`, linked && `${linked} linked to deals`, moved && `${moved} ${moved === 1 ? "deal" : "deals"} updated`].filter(Boolean).join(", ");
       if (said || !quiet) { setUndo(null); setNotice(said ? `Email checked: ${said}.` : "Email checked. Nothing new."); }
     } catch (e) {
       const err = e as ApiError;

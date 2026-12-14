@@ -17,6 +17,7 @@
 //   GET   inbox              my email threads waiting for a decision (private to me)
 //   POST  threads/:id/deal   add a thread as a new deal, or link it to an existing one
 //   POST  threads/:id/ignore not a deal
+//   POST  threads/:id/mute   never show me this sender again
 //   POST  import-asana       bring the desk in line with Asana's Customer Pipeline: add
 //                            missing cards, and follow each card's column, waiting-on,
 //                            assignee and due date
@@ -31,7 +32,7 @@ import { moveTo, setWaitingOn, sectionForStage, listPipelineCards, askClaude } f
 import {
   MailError, type MailConfig, authUrl, signState, readState, exchangeCode, accessToken, profileEmail, revoke, unseal,
   getMailbox, listMailboxes, saveMailbox, deleteMailbox, listInbox, listDealThreads, inboxCount, linkThread, ignoreThread, saveGuess,
-  syncMailbox, guessPrompt, parseGuesses, saveDraft, ownsThread,
+  syncMailbox, guessPrompt, parseGuesses, saveDraft, ownsThread, unjudged, muteSender, inboxPlace,
 } from "../../_lib/mail.js";
 
 type Env = { DB?: Db; GOOGLE_CLIENT_ID?: string; GOOGLE_CLIENT_SECRET?: string; ADMIN_EMAILS?: string; INTAKE_SECRET?: string; ASANA_TOKEN?: string; [k: string]: unknown };
@@ -177,11 +178,22 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
             await mirrorToAsana(db, after, changed, Boolean(env.ASANA_TOKEN));
             moved++;
           }
-          // Claude's first read of what's new in the Inbox: which threads look like deals.
-          if (r.queued.length) {
-            const { system, user } = guessPrompt(r.queued);
-            const guesses = parseGuesses((await askClaude(system, user).catch(() => null)) || "", r.queued.length);
-            for (const [i, g] of guesses.entries()) if (g) await saveGuess(db, me, r.queued[i].thread_id, g.deal ? "deal" : "not", g.company, g.why);
+          // A deal matched by its company's name had no contact on file: the sender becomes it.
+          for (const l of r.learned) {
+            const deal = deals.find((d) => d.id === l.dealId);
+            if (!deal || deal.contact_email) continue;
+            await updateDeal(db, deal.id, { contact_email: l.email, ...(deal.contact_name || !l.name ? {} : { contact_name: l.name }) }, "Email");
+            deal.contact_email = l.email;
+          }
+          // Claude reads what's waiting and addressed to this person: a new deal, about a company on the desk, or neither,
+          // and whether it's waiting on a reply. Ten at a time, so no answer is cut short.
+          const onDesk = deals.filter((d) => d.stage !== "passed" && d.stage !== "rejected");
+          const todo = await unjudged(db, me, 30);
+          for (let at = 0; at < todo.length; at += 10) {
+            const batch = todo.slice(at, at + 10);
+            const { system, user } = guessPrompt(batch, onDesk, firstNameOf(me));
+            const guesses = parseGuesses((await askClaude(system, user).catch((e) => { console.error("inbox read failed", e); return null; })) || "", batch.length, onDesk.map((d) => d.id));
+            for (const [n, g] of guesses.entries()) if (g) await saveGuess(db, me, batch[n].thread_id, g);
           }
           return json(200, { queued: r.queued.length, linked: r.linked, moved, more: r.more, mail: await mailStatus(db, me, true) });
         }
@@ -195,6 +207,12 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
           return json(200, saved);
         }
         if (head === "inbox" && method === "GET") return json(200, { threads: (await listInbox(db, me)).map(publicThread) });
+        if (head === "threads" && id && tail === "mute" && method === "POST") {
+          const row = (await listInbox(db, me)).find((t) => t.thread_id === id);
+          if (!row?.from_email) return json(404, { error: "That email isn't in your Inbox any more." });
+          await muteSender(db, me, row.from_email);
+          return json(200, { ok: true, sender: row.from_email });
+        }
         if (head === "threads" && id && tail === "ignore" && method === "POST") {
           await ignoreThread(db, me, id);
           return json(200, { ok: true });
@@ -205,7 +223,12 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
           let dealId = String(body.deal_id || "");
           if (dealId) await getDeal(db, dealId);
           else dealId = (await createDeal(db, cleanInput(body.deal, team), me, { source: "email" })).id;
-          await linkThread(db, me, id, dealId);
+          const row = await linkThread(db, me, id, dealId);
+          // A deal with no contact yet takes the email's sender as its contact, so their next email links itself.
+          const linked = (await getDeal(db, dealId)).deal;
+          if (!linked.contact_email && row.from_email) {
+            await updateDeal(db, dealId, { contact_email: row.from_email, ...(linked.contact_name || !row.from_name ? {} : { contact_name: row.from_name }) }, me);
+          }
           return json(201, await getDeal(db, dealId));
         }
       } catch (e) {
@@ -259,10 +282,18 @@ async function mirrorToAsana(db: Db, deal: { id: string; asana_gid: string | nul
 
 // ---- Email helpers -------------------------------------------------------------
 
-type ThreadOut = { id: string; mailbox: string; subject: string | null; from_name: string | null; from_email: string | null; snippet: string | null; last_at: string | null; last_from_me: boolean; messages: number; guess: string | null; guess_company: string | null; guess_why: string | null };
+type ThreadOut = {
+  id: string; mailbox: string; subject: string | null; from_name: string | null; from_email: string | null; snippet: string | null; last_at: string | null;
+  last_from_me: boolean; messages: number; guess: string | null; guess_company: string | null; guess_why: string | null; guess_deal_id: string | null;
+  /** Where it sits in the Inbox tab: reply | waiting | hidden, and for hidden ones, why. */
+  place: string; hidden_why: string | null;
+};
+const firstNameOf = (email: string) => { const n = email.split("@")[0].split(/[._-]/)[0]; return n.charAt(0).toUpperCase() + n.slice(1); };
 const publicThread = (t: Awaited<ReturnType<typeof listInbox>>[number]): ThreadOut => ({
   id: t.thread_id, mailbox: t.mailbox, subject: t.subject, from_name: t.from_name, from_email: t.from_email, snippet: t.snippet,
-  last_at: t.last_at, last_from_me: Boolean(t.last_from_me), messages: t.messages, guess: t.guess, guess_company: t.guess_company, guess_why: t.guess_why,
+  last_at: t.last_at, last_from_me: Boolean(t.last_from_me), messages: t.messages, guess: t.guess, guess_company: t.guess_company, guess_why: t.guess_why, guess_deal_id: t.guess_deal_id,
+  place: inboxPlace(t),
+  hidden_why: t.recurring ? "Recurring report" : !t.direct ? "You're only copied" : t.guess === "not" ? t.guess_why || "Not about a deal" : null,
 });
 
 /** A deal's email threads from every connected mailbox. If the tables aren't there yet, the deal still opens. */

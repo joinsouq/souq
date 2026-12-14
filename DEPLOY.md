@@ -158,13 +158,17 @@ To add or remove someone, set `ADMIN_EMAILS` again and redeploy. Removal takes e
 Each person can connect their own Gmail from the desk's **Inbox** tab. The desk then:
 
 - links emails from a deal's contact to that deal, and shows them on the deal for the team (who it's with, subject, a one-line preview);
-- queues other outside emails in that person's Inbox tab, private to them, to add as a deal, link, or dismiss;
+- queues other emails that someone outside the team wrote to that person in their Inbox tab, private to them, sorted into **Needs your reply** and **Waiting on them**, to add as a deal, link, or dismiss;
 - flips "whose move" when a linked thread gets new mail (they wrote: ours; we wrote: theirs), on the desk and on the Asana card;
 - saves a drafted reply to that person's Gmail drafts. It has no permission to send.
 
-Message bodies are never stored. For emails that don't match a deal, the sender, subject and preview line go to Claude to judge whether it looks like a deal. Each person's Google token is stored encrypted with a key derived from `INTAKE_SECRET`, so changing that secret disconnects everyone's Gmail (they just connect again).
+What never reaches the Inbox tab: Gmail's Promotions, Social, Forums and Updates categories, automated senders (no-reply, security, receipts), and mass mail (anything with an unsubscribe header, bulk or auto-submitted). What is kept but folded away under "Kept out of your way": mail the person is only copied on, recurring reports (three or more waiting emails with the same subject once dates are taken out), and emails Claude judged not to be about a deal. "Hide this sender" keeps one sender out for good (table `mail_mutes`). Only "Needs your reply" counts toward the badge.
 
-Code: `functions/_lib/mail.ts`, tables in `migrations/0002_mail.sql` (already applied to `souq-deals`).
+A deal with no contact email is matched by name instead: the sender's name, their own domain, or a Gmail-style mailbox name has to be the company name (or one begins with the other), and only one open deal may fit. The sender then becomes that deal's contact, so later emails link by address.
+
+Message bodies are never stored. For emails written to the person that don't match a deal, the sender, subject and preview line go to Claude, along with the names of the companies on the desk, to judge whether it is a new deal, about an existing one, or neither, and whether it is waiting on a reply. Each person's Google token is stored encrypted with a key derived from `INTAKE_SECRET`, so changing that secret disconnects everyone's Gmail (they just connect again).
+
+Code: `functions/_lib/mail.ts`, tables in `migrations/0002_mail.sql` and `migrations/0003_mail_relevance.sql` (both already applied to `souq-deals`).
 
 Already done in Google Cloud (project `crafty-shield-512200-c5`): the app is **Internal** (only accounts in Souq's Google Workspace), the Gmail API is on, and the client's redirect URIs are set. The one thing left:
 
