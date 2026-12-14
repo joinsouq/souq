@@ -153,7 +153,7 @@ test("deals: add, change, note, and the history says who did what", async () => 
   assert.deepEqual(events.map((e) => e.kind), ["note", "change", "created"]);
   assert.equal(events[0].text, "Three questions still unanswered.");
   assert.equal(events[0].who, TEAM[1]);
-  assert.match(events[1].text, /Stage: New to Underwriting/);
+  assert.match(events[1].text, /Stage: New to Diligence/);
   assert.match(events[1].text, /Needs reply/);
   assert.match(events[1].text, /Deadline cleared/);
 });
@@ -190,6 +190,9 @@ test("Asana card: read the way the website writes them", () => {
 test("Asana columns map to desk stages", () => {
   assert.equal(stageForSection("1218558205461144", "Diligence"), "underwriting");
   assert.equal(stageForSection("1218558190765255", "Parked"), "passed");
+  assert.equal(stageForSection("1220962135648642", "Reject"), "rejected");
+  assert.equal(stageForSection("996", "Rejected / declined"), "rejected", "a renamed reject column still counts");
+  assert.equal(stageForSection("995", "Parked for now"), "passed");
   assert.equal(stageForSection("999", "Documents requested"), "documents");
   assert.equal(stageForSection("998", "Signing"), "closing");
   assert.equal(stageForSection("997", "Some new column"), null);
@@ -212,7 +215,7 @@ test("Asana sync: new cards are added once; moves are followed only when asked",
   assert.equal((await listDeals(db))[0].stage, "proposal");
 
   // Someone moves the card in Asana: the deal follows, and keeps everything else.
-  assert.equal(await syncCard(db, { ...card, sectionGid: "1218558205461144" }, "Asana", { follow: true }), "moved");
+  assert.equal(await syncCard(db, { ...card, sectionGid: "1218558205461144" }, "Asana", { follow: true }), "updated");
   assert.equal(await syncCard(db, { ...card, sectionGid: "1218558205461144" }, "Asana", { follow: true }), "unchanged");
   assert.equal(await syncCard(db, { ...card, sectionGid: "777", sectionName: "Mystery" }, "Asana", { follow: true }), "unchanged", "unknown column changes nothing");
   [deal] = await listDeals(db);
@@ -280,4 +283,37 @@ test("follow-up draft: Claude's reply is split into subject and body", () => {
   assert.deepEqual(parseDraft("Subject: Re: your application\n\nHi Khalid,\n\nThree things.\n\nAhmad"), { subject: "Re: your application", body: "Hi Khalid,\n\nThree things.\n\nAhmad" });
   assert.deepEqual(parseDraft("Hi Khalid, quick one."), { subject: "", body: "Hi Khalid, quick one." });
   assert.ok(!parseDraft("Subject: Hi\n\nOne thing \u2014 two.").body.includes("\u2014"), "em dashes are taken out");
+});
+
+test("Asana sync: a rejected card is never shown as New", async () => {
+  const db = testDb();
+  await syncCard(db, { gid: "50", name: "Avanti Milano (Mazen Arafat)", sectionGid: "1220962135648642", sectionName: "Reject", path: "funding", waitingOn: "Souq", dueOn: "2026-09-18" }, "Asana");
+  const [deal] = await listDeals(db);
+  assert.equal(deal.stage, "rejected");
+  assert.equal(deal.due, null, "an old due date on a rejected card isn't carried over");
+});
+
+test("Asana sync: assignee, due date and waiting-on come across, and desk edits are kept", async () => {
+  const db = testDb();
+  const card = { gid: "60", name: "Hearthy (Riaz Surti)", sectionGid: "1218558205461144", sectionName: "Diligence", waitingOn: "Founder", assigneeEmail: "Amna@joinsouq.com", dueOn: "2026-09-21" };
+  await syncCard(db, card, "Asana");
+  let [deal] = await listDeals(db);
+  assert.deepEqual([deal.stage, deal.ball, deal.owner, deal.due], ["underwriting", "them", "amna@joinsouq.com", "2026-09-21"]);
+
+  // The desk reassigns it and sets its own deadline; Asana flips waiting-on and moves the card.
+  await updateDeal(db, deal.id, { owner: "ahmad@souq.capital", due: "2026-12-20" }, TEAM[0]);
+  const moved = { ...card, sectionGid: "1218558260175604", sectionName: "Proposal", waitingOn: "Souq", assigneeEmail: "safeer@joinsouq.com", dueOn: "2026-10-01" };
+  assert.equal(await syncCard(db, moved, "Asana", { follow: true }), "updated");
+  [deal] = await listDeals(db);
+  assert.deepEqual([deal.stage, deal.ball, deal.owner, deal.due], ["proposal", "souq", "ahmad@souq.capital", "2026-12-20"]);
+  assert.equal(await syncCard(db, moved, "Asana", { follow: true }), "unchanged", "running it again changes nothing");
+
+  // A card with no assignee, date or waiting-on doesn't blank anything out.
+  assert.equal(await syncCard(db, { gid: "60", name: card.name, sectionGid: "1218558260175604" }, "Asana", { follow: true }), "unchanged");
+
+  // Empty desk fields are filled from Asana.
+  await updateDeal(db, deal.id, { owner: null, due: null }, TEAM[0]);
+  await syncCard(db, moved, "Asana", { follow: true });
+  [deal] = await listDeals(db);
+  assert.deepEqual([deal.owner, deal.due], ["safeer@joinsouq.com", "2026-10-01"]);
 });

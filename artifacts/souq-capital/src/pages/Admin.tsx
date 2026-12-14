@@ -12,12 +12,15 @@ import "@/styles/admin.css";
 
 // ---- Shapes (mirrors functions/_lib/deals.ts) --------------------------------
 
-const STAGES = ["new", "intro", "proposal", "documents", "underwriting", "closing", "live", "passed"] as const;
+// In the order of the Asana Customer Pipeline columns, with the same names.
+const STAGES = ["new", "intro", "documents", "underwriting", "proposal", "closing", "live", "passed", "rejected"] as const;
 type Stage = (typeof STAGES)[number];
 const STAGE_LABEL: Record<Stage, string> = {
-  new: "New", intro: "Intro call", proposal: "Proposal", documents: "Documents",
-  underwriting: "Underwriting", closing: "Closing", live: "Live", passed: "Passed",
+  new: "New", intro: "Intro call", documents: "Documents requested", underwriting: "Diligence", proposal: "Proposal",
+  closing: "Signing", live: "Live", passed: "Parked", rejected: "Rejected",
 };
+/** Parked (not now) and Rejected: deals we're no longer working. */
+const isClosedStage = (s: Stage) => s === "passed" || s === "rejected";
 const KIND_LABEL = { capital: "Capital", accelerator: "Accelerator", "3pl": "3PL", services: "Services", other: "Other" } as const;
 type Kind = keyof typeof KIND_LABEL;
 
@@ -72,7 +75,7 @@ const inDays = (n: number) => { const d = new Date(); d.setDate(d.getDate() + n)
 const shortDate = (s: string) => new Date(`${s}T12:00:00`).toLocaleDateString("en-US", { month: "short", day: "numeric" });
 const when = (iso: string) => new Date(iso).toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
 const daysSince = (iso: string) => Math.floor((Date.now() - new Date(iso).getTime()) / 86_400_000);
-const isOpen = (d: Deal) => d.stage !== "passed" && d.stage !== "live";
+const isOpen = (d: Deal) => !isClosedStage(d.stage) && d.stage !== "live";
 const isOverdue = (d: Deal) => Boolean(d.due) && isOpen(d) && d.due! < today();
 /** Open deals nobody has touched in a week. */
 const isQuiet = (d: Deal) => isOpen(d) && daysSince(d.updated_at) >= 7;
@@ -314,7 +317,7 @@ function Avatar({ email }: { email: string | null }) {
 
 /** How far along a deal is, as a row of dots with the stage's name. */
 function Progress({ stage }: { stage: Stage }) {
-  if (stage === "passed" || stage === "live") return <em className={`dd-tag dd-s-${stage}`}>{STAGE_LABEL[stage]}</em>;
+  if (isClosedStage(stage) || stage === "live") return <em className={`dd-tag dd-s-${stage}`}>{STAGE_LABEL[stage]}</em>;
   const at = OPEN_STAGES.indexOf(stage);
   return (
     <span className="dd-progress" title={`Step ${at + 1} of ${OPEN_STAGES.length}: ${STAGE_LABEL[stage]}`}>
@@ -445,14 +448,94 @@ function Today({ deals, me, mine, onOpen, onFlip, onDraft, onAdd, onSee }: {
   );
 }
 
+// ---- The board: one column per stage, like the Asana pipeline -----------------------
+
+const boardOrder = (a: Deal, b: Deal) =>
+  (a.ball === b.ball ? 0 : a.ball === "souq" ? -1 : 1) ||
+  (a.due && b.due ? a.due.localeCompare(b.due) : a.due ? -1 : b.due ? 1 : b.updated_at.localeCompare(a.updated_at));
+
+function Board({ deals, onOpen, onMove, onFlip }: { deals: Deal[]; onOpen: (id: string) => void; onMove: (d: Deal, to: Stage) => void; onFlip: (d: Deal) => void }) {
+  const [over, setOver] = useState<Stage | null>(null);
+  const [dragging, setDragging] = useState<string | null>(null);
+  // Parked and Rejected start folded away so the live pipeline is what you read first.
+  const [unfolded, setUnfolded] = useState<Partial<Record<Stage, boolean>>>({});
+
+  const drop = (to: Stage) => {
+    const d = deals.find((x) => x.id === dragging);
+    setOver(null);
+    setDragging(null);
+    if (d && d.stage !== to) onMove(d, to);
+  };
+
+  return (
+    <div className="dd-board" role="list" aria-label="Deals by stage">
+      {STAGES.map((stage) => {
+        const list = deals.filter((d) => d.stage === stage).sort(boardOrder);
+        const folded = isClosedStage(stage) && !unfolded[stage];
+        // Asana has no Signing column until a deal reaches it, so it only shows when it's in use (or while dragging).
+        if (stage === "closing" && !list.length && !dragging) return null;
+        const dropProps = {
+          onDragOver: (e: { preventDefault(): void }) => { if (dragging) { e.preventDefault(); setOver(stage); } },
+          onDragLeave: () => setOver((o) => (o === stage ? null : o)),
+          onDrop: (e: { preventDefault(): void }) => { e.preventDefault(); drop(stage); },
+        };
+        if (folded) {
+          return (
+            <button key={stage} type="button" role="listitem" className={over === stage ? "dd-col dd-col-folded dd-col-over" : "dd-col dd-col-folded"} onClick={() => setUnfolded({ ...unfolded, [stage]: true })} title={`Show ${STAGE_LABEL[stage]}`} {...dropProps}>
+              <span className="dd-col-n">{list.length}</span>
+              <span className="dd-col-name">{STAGE_LABEL[stage]}</span>
+            </button>
+          );
+        }
+        return (
+          <section key={stage} role="listitem" className={`dd-col${over === stage ? " dd-col-over" : ""}${isClosedStage(stage) || stage === "live" ? " dd-col-quiet" : ""}`} {...dropProps}>
+            <header className="dd-col-head">
+              <h2>{STAGE_LABEL[stage]}</h2>
+              <span className="dd-col-n">{list.length}</span>
+              {total(list) > 0 && <span className="dd-muted">{money(total(list))}</span>}
+              {isClosedStage(stage) && <button type="button" className="dd-link" onClick={() => setUnfolded({ ...unfolded, [stage]: false })}>Hide</button>}
+            </header>
+            {list.length === 0 && <p className="dd-col-empty">{dragging ? "Drop here" : "Nothing here"}</p>}
+            {list.map((d) => (
+              <article
+                key={d.id} className={`dd-bcard${isOpen(d) && d.ball === "souq" ? " dd-bcard-ours" : ""}${dragging === d.id ? " dd-bcard-drag" : ""}`}
+                draggable onDragStart={(e) => { e.dataTransfer.setData("text/plain", d.id); e.dataTransfer.effectAllowed = "move"; setDragging(d.id); }}
+                onDragEnd={() => { setDragging(null); setOver(null); }} onClick={() => onOpen(d.id)}
+              >
+                <h3><button type="button" className="dd-open" onClick={(e) => { e.stopPropagation(); onOpen(d.id); }}>{d.company}</button></h3>
+                {(d.contact_name || d.kind !== "other") && <p className="dd-bcard-sub">{[d.contact_name, d.kind !== "other" && KIND_LABEL[d.kind]].filter(Boolean).join(" · ")}</p>}
+                {(d.amount != null || d.ask) && <p className="dd-bcard-ask">{[money(d.amount), d.ask].filter(Boolean).join(" ")}</p>}
+                {d.next_step && <p className="dd-bcard-next"><span className="dd-muted">Next:</span> {d.next_step}</p>}
+                <footer>
+                  {isOpen(d) && (
+                    <button
+                      type="button" className={`dd-ball dd-ball-${d.ball}`} title={d.ball === "souq" ? "Click once we've replied" : "Click when they've come back to us"}
+                      onClick={(e) => { e.stopPropagation(); onFlip(d); }}
+                    >
+                      {d.ball === "souq" ? "We owe a reply" : "Waiting on them"}
+                    </button>
+                  )}
+                  {d.due && <span className={isOverdue(d) ? "dd-late" : "dd-muted"}>{dueWords(d)}</span>}
+                  <span className="dd-bcard-owner"><Avatar email={d.owner} /></span>
+                </footer>
+              </article>
+            ))}
+          </section>
+        );
+      })}
+    </div>
+  );
+}
+
 // ---- The desk --------------------------------------------------------------------
 
-type View = "today" | "all";
+type View = "board" | "today" | "all";
+type Undo = { id: string; patch: Patch };
 
 function Desk({ me, onSignedOut, theme, onTheme }: { me: Me; onSignedOut: () => void; theme: Theme; onTheme: () => void }) {
   const [deals, setDeals] = useState<Deal[] | null>(null);
   const [error, setError] = useState("");
-  const [view, setView] = useState<View>("today");
+  const [view, setView] = useState<View>("board");
   const [filter, setFilter] = useState<Filter>("open");
   const [sort, setSort] = useState<Sort>("due");
   const [mine, setMine] = useState(false);
@@ -461,7 +544,7 @@ function Desk({ me, onSignedOut, theme, onTheme }: { me: Me; onSignedOut: () => 
   const [draftFor, setDraftFor] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
   const [notice, setNotice] = useState("");
-  const [undo, setUndo] = useState<Deal | null>(null);
+  const [undo, setUndo] = useState<Undo | null>(null);
   const [pulling, setPulling] = useState(false);
   const search = useRef<HTMLInputElement>(null);
   const menu = useRef<HTMLDetailsElement>(null);
@@ -497,7 +580,7 @@ function Desk({ me, onSignedOut, theme, onTheme }: { me: Me; onSignedOut: () => 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (openId || adding || typing(e.target) || e.metaKey || e.ctrlKey || e.altKey) return;
-      if (e.key === "/") { e.preventDefault(); setView("all"); setTimeout(() => search.current?.focus(), 0); }
+      if (e.key === "/") { e.preventDefault(); setView((v) => (v === "today" ? "board" : v)); setTimeout(() => search.current?.focus(), 0); }
       if (e.key === "n") { e.preventDefault(); setAdding(true); }
     };
     window.addEventListener("keydown", onKey);
@@ -532,27 +615,53 @@ function Desk({ me, onSignedOut, theme, onTheme }: { me: Me; onSignedOut: () => 
 
   const put = useCallback((d: Deal) => setDeals((all) => (all || []).map((x) => (x.id === d.id ? d : x))), []);
 
-  /** Hands the move to the other side, with a few seconds to undo a slip of the finger. */
-  async function flip(d: Deal, isUndo = false) {
-    const ball = d.ball === "souq" ? "them" : "souq";
-    put({ ...d, ball });
+  /** A quick change made straight from the list or the board, with a few seconds to undo a slip. */
+  async function change(d: Deal, patch: Patch, said: string, isUndo = false) {
+    put({ ...d, ...patch } as Deal);
     try {
-      const r = await api<{ deal: Deal; asana: string }>(`deals/${d.id}`, "PATCH", { ball });
+      const r = await api<{ deal: Deal; asana: string }>(`deals/${d.id}`, "PATCH", patch);
       put(r.deal);
-      setUndo(isUndo ? null : r.deal);
-      setNotice(`${d.company}: ${isUndo ? "put back" : ball === "them" ? "marked as replied, now waiting on them" : "back with us, needs a reply"}.${r.asana === "failed" ? " The Asana card didn't update." : ""}`);
+      setUndo(isUndo ? null : { id: d.id, patch: Object.fromEntries(Object.keys(patch).map((k) => [k, d[k as keyof Deal]])) as Patch });
+      setNotice(`${d.company}: ${isUndo ? "put back" : said}.${r.asana === "failed" ? " The Asana card didn't update." : ""}`);
     } catch (e) { put(d); fail(e); }
   }
-
-  async function pull() {
-    setPulling(true);
-    try {
-      const { added } = await api<{ added: number }>("import-asana", "POST", {});
-      setNotice(added ? `Added ${added} ${added === 1 ? "deal" : "deals"} from Asana.` : "Nothing new in Asana.");
-      await load();
-    } catch (e) { fail(e); }
-    setPulling(false);
+  /** Hands the move to the other side. */
+  const flip = (d: Deal) =>
+    change(d, { ball: d.ball === "souq" ? "them" : "souq" }, d.ball === "souq" ? "marked as replied, now waiting on them" : "back with us, needs a reply");
+  /** Moves a deal to another column. */
+  function move(d: Deal, to: Stage) {
+    // While Asana is in use, moving a card to "Documents requested" emails the founder their upload link.
+    if (to === "documents" && d.asana_gid && !window.confirm(`Moving ${d.company} to Documents requested emails the founder their document upload link. Send it now?`)) return;
+    change(d, { stage: to }, `moved to ${STAGE_LABEL[to]}`);
   }
+  function undoLast() {
+    const u = undo;
+    const d = u && (deals || []).find((x) => x.id === u.id);
+    setUndo(null);
+    if (u && d) change(d, u.patch, "", true);
+  }
+
+  // The desk keeps itself in line with the Asana board: once when it opens, and from the More menu.
+  const syncAsana = useCallback(async (quiet: boolean) => {
+    if (!quiet) setPulling(true);
+    try {
+      const { added, updated } = await api<{ added: number; updated: number }>("import-asana", "POST", {});
+      if (added || updated) {
+        await load();
+        setUndo(null);
+        setNotice(`In line with Asana: ${[added && `${added} added`, updated && `${updated} updated`].filter(Boolean).join(", ")}.`);
+      } else if (!quiet) { setUndo(null); setNotice("Already in line with Asana."); }
+    } catch (e) { if (!quiet) fail(e); }
+    if (!quiet) setPulling(false);
+  }, [load, fail]);
+  const synced = useRef(false);
+  useEffect(() => {
+    if (synced.current) return;
+    synced.current = true;
+    syncAsana(true);
+  }, [syncAsana]);
+  const pull = () => syncAsana(false);
+
   async function signOut() {
     await api("logout", "POST", {}).catch(() => {});
     onSignedOut();
@@ -570,6 +679,11 @@ function Desk({ me, onSignedOut, theme, onTheme }: { me: Me; onSignedOut: () => 
     </button>
   );
   const shownIds = shown.map((d) => d.id);
+  const boardDeals = useMemo(() => {
+    const term = q.trim().toLowerCase();
+    return scoped.filter((d) => !term || [d.company, d.legal_name, d.contact_name, d.contact_email, d.ask, d.next_step].some((v) => v?.toLowerCase().includes(term)));
+  }, [scoped, q]);
+  const boardIds = useMemo(() => STAGES.flatMap((st) => boardDeals.filter((d) => d.stage === st).sort(boardOrder).map((d) => d.id)), [boardDeals]);
   const openDeal = (id: string, draft = false) => { setDraftFor(draft ? id : null); setOpenId(id); };
 
   return (
@@ -578,8 +692,9 @@ function Desk({ me, onSignedOut, theme, onTheme }: { me: Me; onSignedOut: () => 
         <div className="dd-brand">
           <SouqLogo variant={theme === "dark" ? "white" : "black"} className="dd-logo" /><span>Deal Desk</span>
           <nav className="dd-tabs" aria-label="Views">
+            <button type="button" aria-pressed={view === "board"} onClick={() => setView("board")}>Board</button>
             <button type="button" aria-pressed={view === "today"} onClick={() => setView("today")}>Today</button>
-            <button type="button" aria-pressed={view === "all"} onClick={() => setView("all")}>All deals</button>
+            <button type="button" aria-pressed={view === "all"} onClick={() => setView("all")}>List</button>
           </nav>
         </div>
         <div className="dd-user">
@@ -595,7 +710,7 @@ function Desk({ me, onSignedOut, theme, onTheme }: { me: Me; onSignedOut: () => 
                 Download as a spreadsheet<small>{view === "all" ? "The deals listed now" : "Every deal on the desk"}</small>
               </button>
               <button type="button" disabled={pulling} onClick={() => { closeMenu(); pull(); }}>
-                {pulling ? "Checking Asana…" : "Pull from Asana"}<small>Add cards the desk doesn't have yet</small>
+                {pulling ? "Checking Asana…" : "Sync with Asana"}<small>Match the Asana board: columns, waiting on, owners</small>
               </button>
               <button type="button" onClick={() => { closeMenu(); onTheme(); }}>
                 {theme === "dark" ? "Switch to light" : "Switch to dark"}<small>Remembered on this device</small>
@@ -611,15 +726,29 @@ function Desk({ me, onSignedOut, theme, onTheme }: { me: Me; onSignedOut: () => 
       <main className="dd-main">
         {notice && (
           <p className="dd-notice" role="status">
-            {notice} {undo && <button type="button" className="dd-link" onClick={() => { const d = undo; setUndo(null); flip(d, true); }}>Undo</button>}
+            {notice} {undo && <button type="button" className="dd-link" onClick={undoLast}>Undo</button>}
           </p>
         )}
         {error && <p className="dd-alert" role="alert">{error} <button type="button" className="dd-link" onClick={load}>Reload</button></p>}
         {deals === null && !error && <p className="dd-muted dd-empty">Loading deals…</p>}
 
+        {deals && view === "board" && (
+          <>
+            <div className="dd-bar">
+              <input ref={search} className="dd-input dd-search" type="search" placeholder="Search deals (press /)" aria-label="Search deals" value={q} onChange={(e) => setQ(e.target.value)} />
+              <span className="dd-bar-space" />
+              <span className="dd-count dd-muted">
+                {counts.open} open{total(scoped.filter(isOpen)) > 0 && <> · <strong>{money(total(scoped.filter(isOpen)))}</strong></>} · {counts.needs} need a reply
+              </span>
+            </div>
+            <Board deals={boardDeals} onOpen={(id) => openDeal(id)} onMove={move} onFlip={flip} />
+            <p className="dd-hint dd-muted">Drag a card to another column to move it. The coral edge means we owe a reply. Click a card for everything about the deal.</p>
+          </>
+        )}
+
         {deals && view === "today" && (
           <Today
-            deals={scoped} me={me} mine={mine} onOpen={(id) => openDeal(id)} onFlip={(d) => flip(d)} onDraft={(id) => openDeal(id, true)}
+            deals={scoped} me={me} mine={mine} onOpen={(id) => openDeal(id)} onFlip={flip} onDraft={(id) => openDeal(id, true)}
             onAdd={() => setAdding(true)} onSee={(f) => { setFilter(f); setView("all"); }}
           />
         )}
@@ -650,7 +779,7 @@ function Desk({ me, onSignedOut, theme, onTheme }: { me: Me; onSignedOut: () => 
                 <p className="dd-muted">Add the first one, or pull the open cards in from Asana.</p>
                 <p className="dd-empty-actions">
                   <button type="button" className="dd-btn dd-btn-primary" onClick={() => setAdding(true)}>Add deal</button>
-                  <button type="button" className="dd-btn" onClick={pull} disabled={pulling}>{pulling ? "Checking Asana…" : "Pull from Asana"}</button>
+                  <button type="button" className="dd-btn" onClick={pull} disabled={pulling}>{pulling ? "Checking Asana…" : "Sync with Asana"}</button>
                 </p>
               </div>
             )}
@@ -698,7 +827,7 @@ function Desk({ me, onSignedOut, theme, onTheme }: { me: Me; onSignedOut: () => 
 
       {openId && (
         <DealPanel
-          key={openId} id={openId} me={me} ids={view === "all" ? shownIds : []} autoDraft={draftFor === openId}
+          key={openId} id={openId} me={me} ids={view === "all" ? shownIds : view === "board" ? boardIds : []} autoDraft={draftFor === openId}
           onGo={(id) => openDeal(id)} onClose={() => { setOpenId(null); setDraftFor(null); }} onAuth={onSignedOut}
           onSaved={(d, msg) => { put(d); if (msg) { setUndo(null); setNotice(msg); } }}
         />
@@ -794,7 +923,7 @@ function DealPanel({ id, me, ids, autoDraft, onGo, onClose, onSaved, onAuth }: {
   const [error, setError] = useState("");
   const [status, setStatus] = useState<"" | "saving" | "saved">("");
   const [note, setNote] = useState("");
-  const [passing, setPassing] = useState(false);
+  const [passing, setPassing] = useState<"passed" | "rejected" | null>(null);
   const [passWhy, setPassWhy] = useState("");
   const [passRevisit, setPassRevisit] = useState("");
   const [draft, setDraft] = useState<{ subject: string; body: string; to: string | null } | null>(null);
@@ -848,18 +977,19 @@ function DealPanel({ id, me, ids, autoDraft, onGo, onClose, onSaved, onAuth }: {
 
   function pickStage(stage: Stage) {
     if (!deal || stage === deal.stage) return;
-    if (stage === "passed") { setPassing(true); setPassRevisit(""); setPassWhy(""); return; }
+    if (stage === "passed" || stage === "rejected") { setPassing(stage); setPassRevisit(""); setPassWhy(""); return; }
     // While Asana is in use, moving a card to "Documents requested" emails the founder their upload link.
     if (stage === "documents" && deal.asana_gid && !window.confirm("Moving this deal to Documents emails the founder their document upload link. Send it now?")) return;
-    setPassing(false);
+    setPassing(null);
     save({ stage });
   }
   async function confirmPass(e: FormEvent) {
     e.preventDefault();
-    const errors = await save({ stage: "passed", due: passRevisit || null });
+    if (!passing) return;
+    const errors = await save({ stage: passing, due: passing === "passed" ? passRevisit || null : null });
     if (errors) return;
-    if (passWhy.trim()) await postNote(`Passed: ${passWhy.trim()}`);
-    setPassing(false);
+    if (passWhy.trim()) await postNote(`${STAGE_LABEL[passing]}: ${passWhy.trim()}`);
+    setPassing(null);
   }
 
   async function postNote(text: string) {
@@ -934,7 +1064,7 @@ function DealPanel({ id, me, ids, autoDraft, onGo, onClose, onSaved, onAuth }: {
               {STAGES.map((s) => (
                 <button
                   key={s} type="button" aria-pressed={deal.stage === s} onClick={() => pickStage(s)}
-                  className={s === "passed" ? "dd-stage dd-stage-pass" : deal.stage !== "passed" && STAGES.indexOf(s) < STAGES.indexOf(deal.stage) ? "dd-stage dd-stage-done" : "dd-stage"}
+                  className={s === "passed" ? "dd-stage dd-stage-pass" : s === "rejected" ? "dd-stage dd-stage-rej" : !isClosedStage(deal.stage) && STAGES.indexOf(s) < STAGES.indexOf(deal.stage) ? "dd-stage dd-stage-done" : "dd-stage"}
                 >
                   {STAGE_LABEL[s]}
                 </button>
@@ -942,15 +1072,17 @@ function DealPanel({ id, me, ids, autoDraft, onGo, onClose, onSaved, onAuth }: {
             </div>
             {passing && (
               <form className="dd-pass" onSubmit={confirmPass}>
-                <Field label="Why are we passing? (saved as a note)" wide>
+                <Field label={passing === "passed" ? "Why are we parking it? (saved as a note)" : "Why are we rejecting it? (saved as a note)"} wide>
                   <textarea className="dd-input" rows={2} autoFocus value={passWhy} onChange={(e) => setPassWhy(e.target.value)} placeholder="Too much debt. Come back in 6 to 12 months if it comes down." />
                 </Field>
-                <Field label="Revisit on (optional)">
+{passing === "passed" && (
+                  <Field label="Revisit on (optional)">
                   <input className="dd-input" type="date" value={passRevisit} onChange={(e) => setPassRevisit(e.target.value)} />
                 </Field>
+                )}
                 <div className="dd-actions">
-                  <button type="submit" className="dd-btn dd-btn-primary">Mark as passed</button>
-                  <button type="button" className="dd-link" onClick={() => setPassing(false)}>Cancel</button>
+                  <button type="submit" className="dd-btn dd-btn-primary">{passing === "passed" ? "Park it" : "Reject it"}</button>
+                  <button type="button" className="dd-link" onClick={() => setPassing(null)}>Cancel</button>
                 </div>
               </form>
             )}
@@ -971,7 +1103,7 @@ function DealPanel({ id, me, ids, autoDraft, onGo, onClose, onSaved, onAuth }: {
             <Field label="Owner">
               <select className="dd-input" value={deal.owner ?? ""} onChange={(e) => save({ owner: e.target.value || null })}>
                 <option value="">Unassigned</option>
-                {me.team.map((t) => <option key={t} value={t}>{firstName(t)}</option>)}
+                {[...new Set([...me.team, ...(deal.owner ? [deal.owner] : [])])].map((t) => <option key={t} value={t}>{firstName(t)}</option>)}
               </select>
             </Field>
             <Field

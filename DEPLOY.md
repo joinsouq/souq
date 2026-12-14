@@ -158,6 +158,8 @@ To add or remove someone, set `ADMIN_EMAILS` again and redeploy. Removal takes e
 - A website application creates the Asana card as before, and the deal on the desk.
 - Changing a deal's stage or whose move it is on the desk moves the Asana card too, so the founder's progress page stays right. Moving a deal to **Documents** moves the card to "Documents requested", which emails the founder their upload link (the desk asks first).
 - Moving a card in Asana moves the deal. A card made by hand in Asana shows up on the desk.
+- Every time the desk is opened it checks the Asana board and brings itself in line: column, "Waiting on", and (where the desk has none) assignee and due date. "Sync with Asana" in the More menu does the same on demand.
+- The desk's columns are Asana's, in the same order: New, Intro call, Documents requested, Diligence, Proposal, Live, Parked, Rejected (Asana's "Reject"), plus Signing once a deal reaches it.
 - Deals added on the desk by hand don't get an Asana card.
 
 Everything else on a deal (ask, deadline, owner, next step, notes) lives only on the desk.

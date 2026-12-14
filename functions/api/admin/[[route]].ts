@@ -9,7 +9,9 @@
 //   PATCH deals/:id          change a deal
 //   POST  deals/:id/notes    add a note
 //   POST  deals/:id/draft    Claude drafts a follow-up email (shown, never sent)
-//   POST  import-asana       add any Customer Pipeline cards the desk doesn't have yet
+//   POST  import-asana       bring the desk in line with Asana's Customer Pipeline: add
+//                            missing cards, and follow each card's column, waiting-on,
+//                            assignee and due date
 //
 // Everything except me/session/logout needs a signed-in team member
 // (ADMIN_EMAILS). Deals live in the souq-deals database (the DB binding).
@@ -103,11 +105,14 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
     if (head === "import-asana" && method === "POST") {
       if (!env.ASANA_TOKEN) return json(503, { error: "Asana isn't connected on this site." });
       let added = 0;
+      let updated = 0;
       for (const card of await listPipelineCards()) {
         if (card.completed) continue;
-        if ((await syncCard(db, card, me)) === "added") added++;
+        const did = await syncCard(db, card, "Asana", { follow: true });
+        if (did === "added") added++;
+        if (did === "updated") updated++;
       }
-      return json(200, { added });
+      return json(200, { added, updated });
     }
 
     return json(404, { error: "Not found." });

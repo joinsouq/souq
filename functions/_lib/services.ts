@@ -333,7 +333,7 @@ export const comment = (taskGid: string, text: string) => asana(`/tasks/${taskGi
 export const moveTo = (taskGid: string, section: string) => asana(`/sections/${section}/addTask`, "POST", { task: taskGid });
 export const setWaitingOn = (taskGid: string, who: "Founder" | "Souq") =>
   asana(`/tasks/${taskGid}`, "PUT", { custom_fields: { [CF.waitingOn.gid]: CF.waitingOn.options[who] } });
-const TASK_FIELDS = "name,notes,permalink_url,completed,memberships.section.gid,memberships.section.name,memberships.project.gid,custom_fields.gid,custom_fields.enum_value.gid";
+const TASK_FIELDS = "name,notes,permalink_url,completed,due_on,assignee.email,memberships.section.gid,memberships.section.name,memberships.project.gid,custom_fields.gid,custom_fields.enum_value.gid";
 export const getTask = (taskGid: string) => asana(`/tasks/${taskGid}?opt_fields=${TASK_FIELDS}`);
 
 // ---------------------------------------------------------------- Deal Desk
@@ -345,6 +345,7 @@ const PARKED_SECTION = "1218558190765255";
 
 type AsanaTask = {
   gid: string; name?: string; notes?: string; permalink_url?: string; completed?: boolean;
+  due_on?: string | null; assignee?: { email?: string } | null;
   memberships?: { section?: { gid: string; name?: string }; project?: { gid: string } }[];
   custom_fields?: { gid: string; enum_value?: { gid: string } | null }[];
 };
@@ -365,6 +366,8 @@ export function cardFrom(task: AsanaTask): AsanaCard {
     sectionName: section?.name,
     path,
     waitingOn: waiting === CF.waitingOn.options.Founder ? "Founder" : waiting === CF.waitingOn.options.Souq ? "Souq" : undefined,
+    assigneeEmail: task.assignee?.email || undefined,
+    dueOn: task.due_on || undefined,
     completed: task.completed,
   };
 }
@@ -397,6 +400,10 @@ export async function sectionForStage(stage: Stage): Promise<string> {
     case "closing": return ensureSigningSection();
     case "live": return SECTIONS.live;
     case "passed": return PARKED_SECTION;
+    case "rejected": {
+      const sections = (await asana(`/projects/${env("ASANA_PROJECT_ID")}/sections`)) as { gid: string; name: string }[];
+      return sections.find((x) => /reject|declin/i.test(x.name))?.gid || PARKED_SECTION;
+    }
   }
 }
 export const getStory = (storyGid: string) =>
