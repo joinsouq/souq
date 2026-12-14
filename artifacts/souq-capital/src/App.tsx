@@ -10,6 +10,7 @@ import Team from "@/pages/Team";
 import Services from "@/pages/Services";
 import Community from "@/pages/Community";
 import Careers from "@/pages/Careers";
+import Admin from "@/pages/Admin";
 import NotFound from "@/pages/not-found";
 
 function Router() {
@@ -37,6 +38,7 @@ function Router() {
       <Route path="/services" component={Services} />
       <Route path="/community" component={Community} />
       <Route path="/careers" component={Careers} />
+      <Route path="/admin" component={Admin} />
       <Route component={NotFound} />
     </Switch>
   );

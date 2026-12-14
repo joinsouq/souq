@@ -10,7 +10,8 @@
 // so a fake or repeated call can't send anything the card doesn't call for.
 
 import { docSlotsFor, docPathFromNotes } from "../../artifacts/souq-capital/src/intake/forms.js";
-import { ensureDocsRequestedSection, getTask, updateNotes, comment, setWaitingOn } from "../_lib/services.js";
+import { ensureDocsRequestedSection, getTask, updateNotes, comment, setWaitingOn, cardFrom } from "../_lib/services.js";
+import { syncCard, type Db } from "../_lib/deals.js";
 import { documentsRequest, sendEmail } from "../_lib/email.js";
 import { bindEnv } from "../_lib/env.js";
 import { enqueue } from "../_lib/jobs.js";
@@ -41,6 +42,16 @@ export const onRequest: PagesFunction<Record<string, string>> = async ({ request
       .map((e) => e.resource!.gid),
   );
   if (tasks.size) waitUntil(Promise.all([...tasks].map((gid) => handleTask(gid).catch((e) => console.error("docs request failed", gid, e)))));
+
+  // The Deal Desk follows the card: a move in Asana moves the deal, and a
+  // card made by hand in Asana shows up on the desk.
+  const deskDb = (env as unknown as { DB?: Db }).DB;
+  if (deskDb && tasks.size) {
+    waitUntil(Promise.all([...tasks].map(async (gid) => {
+      const card = cardFrom((await getTask(gid)) as Parameters<typeof cardFrom>[0]);
+      if (!card.completed) await syncCard(deskDb, card, "Asana", { follow: true });
+    }).map((p) => p.catch((e) => console.error("deal desk sync failed", e)))));
+  }
 
   // New comments go to the jobs Worker, which reads each one and only acts on "@viktor".
   const comments = (body.events || []).filter(

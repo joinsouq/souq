@@ -11,9 +11,24 @@ compatibility_flags = ["nodejs_compat"]
 #   ASANA_PROJECT_ID, ASANA_ASSIGNEE_ID, RESEND_API_KEY, EMAIL_FROM,
 #   EMAIL_REPLY_TO, ANTHROPIC_API_KEY, ANTHROPIC_MODEL, UNDERWRITING_MODEL,
 #   SOUQ_FILTER_SKILL, SLACK_WEBHOOK_URL (jobs Worker only)
+# Deal Desk (/admin): GOOGLE_CLIENT_ID (the Google sign-in client) and
+#   ADMIN_EMAILS (who can sign in, comma-separated). See DEPLOY.md.
 
 # Slow work (cover sheets, quick looks, underwriting) goes to this queue and
 # runs in the souq-jobs Worker (jobs/), which gets 15 minutes per job.
 [[queues.producers]]
 binding = "JOBS"
 queue = "souq-jobs"
+
+# The Deal Desk's deals (joinsouq.com/admin). Tables are in migrations/;
+# apply new ones with `pnpm deals:migrate`.
+[[d1_databases]]
+binding = "DB"
+database_name = "souq-deals"
+database_id = "94dddac4-8b4b-42ab-a10a-c3114c32d7a0"
+migrations_dir = "migrations"
+
+# Deal Desk sign-in: the Google client ID (public by design; it's sent to every
+# browser that opens /admin). Who may sign in is ADMIN_EMAILS, kept as a secret.
+[vars]
+GOOGLE_CLIENT_ID = "949218191094-lkqkf2m55ob66hos2io9iqqsvnmig273.apps.googleusercontent.com"

@@ -114,6 +114,58 @@ The logs should show `job start` and `job done` for each queued job. Delete the 
 - If a cover sheet or memo never shows up, the card gets a "didn't run" comment and the error is in the Worker's logs (dashboard > souq-jobs > Observability).
 - Change anything in `functions/_lib/` that jobs use (coversheet, underwrite, services)? Redeploy both: `pnpm jobs:deploy` and the site.
 
+## Deal Desk (joinsouq.com/admin)
+
+The team's deal tracker: every deal, its stage, whose move it is, deadlines, notes. Only the people in `ADMIN_EMAILS` can open it, and they sign in with Google.
+
+What it does:
+
+- **The list** shows open deals with amount, stage, whose move, deadline, owner and next step, plus a strip of what's overdue, due in two weeks, or due a second look. Clicking "Needs reply" or "Waiting on them" on a row hands the move to the other side.
+- **A deal** saves as you go: stage, whose move, owner, deadline (with 3 day / 1 week / 2 week shortcuts), amount, next step, summary, notes. Passing a deal asks why (saved as a note) and when to revisit. Prev and Next (or the arrow keys) step through the list, and every deal has its own link.
+- **Draft a follow-up** asks Claude for a reply written from the deal's details and notes (it uses the site's `ANTHROPIC_API_KEY`). The draft is shown to copy or open in your email. The site never sends it.
+- **More** has the deal review rundown (copies the pipeline as text), a spreadsheet download of the current view, and Pull from Asana.
+- Shortcuts: `/` search, `n` new deal, `Esc` close.
+
+| Piece | Where it is |
+| --- | --- |
+| The page | `artifacts/souq-capital/src/pages/Admin.tsx` |
+| The API (`/api/admin/*`) | `functions/api/admin/[[route]].ts` |
+| Sign-in and deal logic | `functions/_lib/adminAuth.ts`, `functions/_lib/deals.ts` |
+| The database | `souq-deals` (Cloudflare D1), bound as `DB` in `wrangler.toml`; tables in `migrations/` |
+| Tests | `pnpm test` |
+
+### One-time setup
+
+The database already exists in the Souq Cloudflare account with its tables. What's left is the Google sign-in and the team list.
+
+1. **Google sign-in client.** In console.cloud.google.com, signed in as a joinsouq.com admin, pick the Souq project (the one that has the Drive service account).
+   - APIs & Services > OAuth consent screen: User type **Internal** (only accounts in Souq's Google Workspace can sign in at all). If someone's Souq address is in a different Workspace (for example a souq.capital account that isn't under the same Google admin), choose **External** and publish the app instead; `ADMIN_EMAILS` is still the gate. App name "Souq Deal Desk".
+   - APIs & Services > Credentials > Create credentials > OAuth client ID > **Web application**. Under "Authorized JavaScript origins" add `https://joinsouq.com`, `https://www.joinsouq.com`, `https://souqweb.pages.dev` and `http://localhost:8788`. No redirect URIs.
+   - Copy the **Client ID** (ends in `.apps.googleusercontent.com`). The client secret isn't used.
+2. **Tell the site.** The client ID is already in `wrangler.toml` under `[vars]` (project `crafty-shield-512200-c5`, client "Souq Deal Desk (web)"). The Google app is in Testing mode, so only its listed test users can sign in: add anyone new under Google Auth Platform > Audience as well as in `ADMIN_EMAILS`.
+
+   ```sh
+   npx wrangler pages secret put ADMIN_EMAILS --project-name souqweb       # comma-separated, the exact Google addresses people sign in with
+   ```
+
+   `INTAKE_SECRET` (already set) signs the sign-in session. Changing it signs everyone out.
+3. **Deploy** (push to `souq-v2`), open `/admin`, sign in, and press **Pull from Asana** once to bring in the open Customer Pipeline cards.
+
+To add or remove someone, set `ADMIN_EMAILS` again and redeploy. Removal takes effect on their next click.
+
+### How it stays in step with Asana (until Asana is retired)
+
+- A website application creates the Asana card as before, and the deal on the desk.
+- Changing a deal's stage or whose move it is on the desk moves the Asana card too, so the founder's progress page stays right. Moving a deal to **Documents** moves the card to "Documents requested", which emails the founder their upload link (the desk asks first).
+- Moving a card in Asana moves the deal. A card made by hand in Asana shows up on the desk.
+- Deals added on the desk by hand don't get an Asana card.
+
+Everything else on a deal (ask, deadline, owner, next step, notes) lives only on the desk.
+
+### Changing the tables
+
+Add a new file to `migrations/` (`0002_...sql`), then `pnpm deals:migrate`. To try it locally first: `npx wrangler d1 migrations apply souq-deals --local`, then `pnpm pages:dev` and open `http://localhost:8788/admin` (put `GOOGLE_CLIENT_ID` and `ADMIN_EMAILS` in `.dev.vars`).
+
 ## Viktor in Slack
 
 Each underwriting draft is posted to #souq-pipeline with its verdict, the Doc link and the Asana card. Reply in that message's thread and tag @Viktor to talk through or edit the draft.

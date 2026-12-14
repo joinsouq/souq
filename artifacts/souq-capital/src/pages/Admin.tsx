@@ -1,0 +1,918 @@
+// joinsouq.com/admin: the Deal Desk. Team only (Sign in with Google).
+// Every deal, where it stands, whose move it is, and what's due.
+// The data comes from /api/admin (functions/api/admin).
+//
+// How it's meant to be used: the list answers "what needs me today"; one
+// click flips whose move it is; opening a deal shows everything about it and
+// saves as you go (no Save button).
+
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
+import SouqLogo from "@/components/SouqLogo";
+import "@/styles/admin.css";
+
+// ---- Shapes (mirrors functions/_lib/deals.ts) --------------------------------
+
+const STAGES = ["new", "intro", "proposal", "documents", "underwriting", "closing", "live", "passed"] as const;
+type Stage = (typeof STAGES)[number];
+const STAGE_LABEL: Record<Stage, string> = {
+  new: "New", intro: "Intro call", proposal: "Proposal", documents: "Documents",
+  underwriting: "Underwriting", closing: "Closing", live: "Live", passed: "Passed",
+};
+const KIND_LABEL = { capital: "Capital", accelerator: "Accelerator", "3pl": "3PL", services: "Services", other: "Other" } as const;
+type Kind = keyof typeof KIND_LABEL;
+
+type Deal = {
+  id: string; company: string; legal_name: string | null; contact_name: string | null; contact_email: string | null;
+  kind: Kind; ask: string | null; amount: number | null; stage: Stage; ball: "souq" | "them"; owner: string | null; due: string | null;
+  next_step: string | null; summary: string | null; source: string; asana_gid: string | null; asana_url: string | null;
+  drive_url: string | null; created_at: string; updated_at: string;
+};
+type DealEvent = { id: number; at: string; who: string; kind: "note" | "change" | "created"; text: string };
+type Me = { email: string; team: string[] };
+type Patch = Partial<Record<keyof Deal, string | number | null>>;
+type FieldErrors = Record<string, string>;
+
+// ---- Small helpers -------------------------------------------------------------
+
+class ApiError extends Error {
+  status: number;
+  data: Record<string, any>;
+  constructor(status: number, data: Record<string, any>) {
+    super(data.error || "Something went wrong. Try again.");
+    this.status = status;
+    this.data = data;
+  }
+}
+
+async function api<T = any>(path: string, method = "GET", body?: unknown): Promise<T> {
+  let r: Response;
+  try {
+    r = await fetch(`/api/admin/${path}`, {
+      method,
+      credentials: "same-origin",
+      headers: body === undefined ? undefined : { "Content-Type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  } catch {
+    throw new ApiError(0, { error: "Can't reach the Deal Desk. Check your connection." });
+  }
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new ApiError(r.status, data);
+  return data as T;
+}
+
+const firstName = (email: string | null) => {
+  if (!email) return "Unassigned";
+  const n = email.split("@")[0].split(/[._-]/)[0];
+  return n.charAt(0).toUpperCase() + n.slice(1);
+};
+const ymd = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+const today = () => ymd(new Date());
+const inDays = (n: number) => { const d = new Date(); d.setDate(d.getDate() + n); return ymd(d); };
+const shortDate = (s: string) => new Date(`${s}T12:00:00`).toLocaleDateString("en-US", { month: "short", day: "numeric" });
+const when = (iso: string) => new Date(iso).toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+const daysSince = (iso: string) => Math.floor((Date.now() - new Date(iso).getTime()) / 86_400_000);
+const isOpen = (d: Deal) => d.stage !== "passed" && d.stage !== "live";
+const isOverdue = (d: Deal) => Boolean(d.due) && isOpen(d) && d.due! < today();
+/** Open deals nobody has touched in a week. */
+const isQuiet = (d: Deal) => isOpen(d) && daysSince(d.updated_at) >= 7;
+
+/** 75000 -> "$75K", 1200000 -> "$1.2M" */
+const money = (n: number | null | undefined) => {
+  if (n == null) return "";
+  if (n >= 1e6) return `$${(n / 1e6).toFixed(n % 1e6 === 0 ? 0 : 1)}M`;
+  if (n >= 1e3) return `$${(n / 1e3).toFixed(n % 1e3 === 0 || n >= 1e5 ? 0 : 1)}K`;
+  return `$${n}`;
+};
+const total = (ds: Deal[]) => ds.reduce((s, d) => s + (d.amount || 0), 0);
+const dueLabel = (d: Deal) => (!d.due ? "" : d.stage === "passed" ? `Revisit ${shortDate(d.due)}` : isOverdue(d) ? `Overdue ${shortDate(d.due)}` : shortDate(d.due));
+const typing = (t: EventTarget | null) => t instanceof HTMLElement && (["INPUT", "TEXTAREA", "SELECT"].includes(t.tagName) || t.isContentEditable);
+
+async function copyText(text: string) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    ta.remove();
+    return ok;
+  }
+}
+
+// ---- Page ----------------------------------------------------------------------
+
+type Gate =
+  | { state: "loading" }
+  | { state: "setup"; missing: string[] }
+  | { state: "signedOut"; clientId: string }
+  | { state: "error"; message: string }
+  | { state: "ready"; me: Me };
+
+export default function Admin() {
+  const [gate, setGate] = useState<Gate>({ state: "loading" });
+
+  const check = useCallback(async () => {
+    try {
+      setGate({ state: "ready", me: await api<Me>("me") });
+    } catch (e) {
+      const err = e as ApiError;
+      if (err.status === 401) setGate({ state: "signedOut", clientId: err.data.clientId });
+      else if (err.status === 503) setGate({ state: "setup", missing: err.data.missing || [] });
+      else setGate({ state: "error", message: err.message });
+    }
+  }, []);
+  const signedIn = useCallback((me: Me) => setGate({ state: "ready", me }), []);
+
+  useEffect(() => {
+    document.title = "Deal Desk · Souq";
+    const meta = document.createElement("meta");
+    meta.name = "robots";
+    meta.content = "noindex, nofollow";
+    document.head.appendChild(meta);
+    check();
+    return () => { meta.remove(); document.title = "Souq"; };
+  }, [check]);
+
+  if (gate.state === "ready") return <Desk me={gate.me} onSignedOut={check} />;
+  return (
+    <div className="dd dd-gate">
+      <div className="dd-gate-card">
+        <SouqLogo variant="white" className="dd-logo" />
+        <h1>Deal Desk</h1>
+        {gate.state === "loading" && <p className="dd-muted">Loading…</p>}
+        {gate.state === "signedOut" && <SignIn clientId={gate.clientId} onDone={signedIn} />}
+        {gate.state === "error" && (<><p className="dd-alert">{gate.message}</p><button className="dd-btn" onClick={check}>Try again</button></>)}
+        {gate.state === "setup" && (
+          <>
+            <p className="dd-muted">Almost there. The site is still missing:</p>
+            <ul className="dd-missing">{gate.missing.map((m) => <li key={m}>{m}</li>)}</ul>
+            <p className="dd-muted">The steps are in DEPLOY.md under "Deal Desk".</p>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ---- Sign in with Google ---------------------------------------------------------
+
+declare global {
+  interface Window { google?: { accounts: { id: { initialize(o: Record<string, unknown>): void; renderButton(el: HTMLElement, o: Record<string, unknown>): void } } } }
+}
+
+function SignIn({ clientId, onDone }: { clientId: string; onDone: (me: Me) => void }) {
+  const holder = useRef<HTMLDivElement>(null);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    const start = () => {
+      if (cancelled || !window.google || !holder.current) return;
+      window.google.accounts.id.initialize({
+        client_id: clientId,
+        callback: async (res: { credential?: string }) => {
+          setBusy(true);
+          setError("");
+          try {
+            onDone(await api<Me>("session", "POST", { credential: res.credential }));
+          } catch (e) {
+            setError((e as Error).message);
+            setBusy(false);
+          }
+        },
+      });
+      window.google.accounts.id.renderButton(holder.current, { theme: "filled_black", size: "large", shape: "pill", text: "signin_with", width: 260 });
+    };
+    if (window.google) start();
+    else {
+      const s = document.createElement("script");
+      s.src = "https://accounts.google.com/gsi/client";
+      s.async = true;
+      s.onload = start;
+      s.onerror = () => setError("Couldn't load Google sign-in. Check your connection or ad blocker.");
+      document.head.appendChild(s);
+    }
+    return () => { cancelled = true; };
+  }, [clientId, onDone]);
+
+  return (
+    <>
+      <p className="dd-muted">Sign in with your Souq email.</p>
+      <div ref={holder} className="dd-google" aria-busy={busy} />
+      {busy && <p className="dd-muted">Signing you in…</p>}
+      {error && <p className="dd-alert" role="alert">{error}</p>}
+    </>
+  );
+}
+
+// ---- The desk --------------------------------------------------------------------
+
+type Filter = "open" | "needs" | "waiting" | "all" | Stage;
+type Sort = "due" | "recent" | "amount" | "name";
+const SORTS: Record<Sort, string> = { due: "Deadline first", recent: "Recently updated", amount: "Largest first", name: "Company A to Z" };
+
+function sortDeals(ds: Deal[], sort: Sort) {
+  const byRecent = (a: Deal, b: Deal) => b.updated_at.localeCompare(a.updated_at);
+  return [...ds].sort(
+    sort === "recent" ? byRecent
+    : sort === "amount" ? (a, b) => (b.amount || 0) - (a.amount || 0) || byRecent(a, b)
+    : sort === "name" ? (a, b) => a.company.localeCompare(b.company)
+    // Deadline first: overdue at the top, then by date, then the ones with no date.
+    : (a, b) => (a.due && b.due ? a.due.localeCompare(b.due) : a.due ? -1 : b.due ? 1 : byRecent(a, b)),
+  );
+}
+
+/** Plain-text rundown for the weekly deal review: paste into Slack, an email or a doc. */
+function agendaText(deals: Deal[]) {
+  const open = deals.filter(isOpen);
+  const line = (d: Deal) =>
+    [`- ${d.company}`, [money(d.amount), d.ask].filter(Boolean).join(" "), STAGE_LABEL[d.stage], d.due && dueLabel(d), firstName(d.owner)].filter(Boolean).join(" · ") +
+    (d.next_step ? `\n  Next: ${d.next_step}` : "");
+  const block = (title: string, ds: Deal[]) => (ds.length ? `\n${title} (${ds.length})\n${sortDeals(ds, "due").map(line).join("\n")}\n` : "");
+  const overdue = open.filter(isOverdue);
+  const rest = open.filter((d) => !isOverdue(d));
+  const revisit = deals.filter((d) => d.stage === "passed" && d.due && d.due <= inDays(14));
+  return (
+    `Souq deal review · ${new Date().toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" })}\n` +
+    `${open.length} open${total(open) ? ` · ${money(total(open))}` : ""}\n` +
+    block("OVERDUE", overdue) +
+    block("NEEDS OUR REPLY", rest.filter((d) => d.ball === "souq")) +
+    block("WAITING ON THEM", rest.filter((d) => d.ball === "them")) +
+    block("TIME TO REVISIT", revisit)
+  ).trim();
+}
+
+function downloadCsv(deals: Deal[]) {
+  const cols: (keyof Deal)[] = ["company", "legal_name", "kind", "ask", "amount", "stage", "ball", "owner", "due", "next_step", "contact_name", "contact_email", "source", "created_at", "updated_at"];
+  const cell = (v: unknown) => {
+    let s = v == null ? "" : String(v);
+    if (/^[=+\-@]/.test(s)) s = `'${s}`; // keep spreadsheets from reading a value as a formula
+    return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+  const csv = [cols.join(","), ...deals.map((d) => cols.map((c) => cell(d[c])).join(","))].join("\n");
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
+  a.download = `souq-deals-${today()}.csv`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+function Desk({ me, onSignedOut }: { me: Me; onSignedOut: () => void }) {
+  const [deals, setDeals] = useState<Deal[] | null>(null);
+  const [error, setError] = useState("");
+  const [filter, setFilter] = useState<Filter>("open");
+  const [sort, setSort] = useState<Sort>("due");
+  const [mine, setMine] = useState(false);
+  const [q, setQ] = useState("");
+  const [openId, setOpenId] = useState<string | null>(() => new URLSearchParams(window.location.search).get("deal"));
+  const [adding, setAdding] = useState(false);
+  const [notice, setNotice] = useState("");
+  const [pulling, setPulling] = useState(false);
+  const search = useRef<HTMLInputElement>(null);
+  const menu = useRef<HTMLDetailsElement>(null);
+
+  const fail = useCallback((e: unknown) => {
+    const err = e as ApiError;
+    if (err.status === 401) onSignedOut();
+    else setError(err.message);
+  }, [onSignedOut]);
+
+  const load = useCallback(async () => {
+    try {
+      setDeals((await api<{ deals: Deal[] }>("deals")).deals);
+      setError("");
+    } catch (e) { fail(e); }
+  }, [fail]);
+  useEffect(() => { load(); }, [load]);
+
+  useEffect(() => {
+    if (!notice) return;
+    const t = setTimeout(() => setNotice(""), 6000);
+    return () => clearTimeout(t);
+  }, [notice]);
+
+  // The open deal is in the address, so a deal can be shared as a link.
+  useEffect(() => {
+    const u = new URL(window.location.href);
+    openId ? u.searchParams.set("deal", openId) : u.searchParams.delete("deal");
+    window.history.replaceState(null, "", u);
+  }, [openId]);
+
+  // "/" jumps to search, "n" starts a new deal.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (openId || adding || typing(e.target) || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key === "/") { e.preventDefault(); search.current?.focus(); }
+      if (e.key === "n") { e.preventDefault(); setAdding(true); }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [openId, adding]);
+
+  const scoped = useMemo(() => (deals || []).filter((d) => !mine || d.owner === me.email), [deals, mine, me.email]);
+  const counts = useMemo(() => {
+    const c: Record<string, number> = { all: scoped.length, open: 0, needs: 0, waiting: 0 };
+    for (const s of STAGES) c[s] = 0;
+    for (const d of scoped) {
+      c[d.stage]++;
+      if (isOpen(d)) { c.open++; d.ball === "souq" ? c.needs++ : c.waiting++; }
+    }
+    return c;
+  }, [scoped]);
+
+  const shown = useMemo(() => {
+    const term = q.trim().toLowerCase();
+    return sortDeals(
+      scoped
+        .filter((d) =>
+          filter === "all" ? true
+          : filter === "open" ? isOpen(d)
+          : filter === "needs" ? isOpen(d) && d.ball === "souq"
+          : filter === "waiting" ? isOpen(d) && d.ball === "them"
+          : d.stage === filter)
+        .filter((d) => !term || [d.company, d.legal_name, d.contact_name, d.contact_email, d.ask, d.next_step].some((v) => v?.toLowerCase().includes(term))),
+      sort,
+    );
+  }, [scoped, filter, q, sort]);
+
+  // Overdue, due in two weeks, or a passed deal whose "revisit" date has come up.
+  const dueSoon = useMemo(
+    () => scoped.filter((d) => d.due && d.stage !== "live" && d.due <= inDays(14)).sort((a, b) => a.due!.localeCompare(b.due!)),
+    [scoped],
+  );
+
+  const put = useCallback((d: Deal) => setDeals((all) => (all || []).map((x) => (x.id === d.id ? d : x))), []);
+
+  /** One click on "Needs reply" / "Waiting on them" hands the move to the other side. */
+  async function flip(d: Deal) {
+    const ball = d.ball === "souq" ? "them" : "souq";
+    put({ ...d, ball });
+    try {
+      const r = await api<{ deal: Deal; asana: string }>(`deals/${d.id}`, "PATCH", { ball });
+      put(r.deal);
+      setNotice(`${d.company}: ${ball === "them" ? "waiting on them now" : "back with us"}.${r.asana === "failed" ? " The Asana card didn't update." : ""}`);
+    } catch (e) { put(d); fail(e); }
+  }
+
+  async function pull() {
+    setPulling(true);
+    try {
+      const { added } = await api<{ added: number }>("import-asana", "POST", {});
+      setNotice(added ? `Added ${added} ${added === 1 ? "deal" : "deals"} from Asana.` : "Nothing new in Asana.");
+      await load();
+    } catch (e) { fail(e); }
+    setPulling(false);
+  }
+  async function signOut() {
+    await api("logout", "POST", {}).catch(() => {});
+    onSignedOut();
+  }
+  const closeMenu = () => menu.current?.removeAttribute("open");
+  useEffect(() => {
+    const away = (e: MouseEvent) => { if (menu.current?.open && !menu.current.contains(e.target as Node)) closeMenu(); };
+    window.addEventListener("mousedown", away);
+    return () => window.removeEventListener("mousedown", away);
+  }, []);
+
+  const chip = (key: Filter, label: string) => (
+    <button key={key} type="button" className="dd-chip" aria-pressed={filter === key} onClick={() => setFilter(key)}>
+      <span className="dd-chip-n">{counts[key] ?? 0}</span>{label}
+    </button>
+  );
+  const shownIds = shown.map((d) => d.id);
+
+  return (
+    <div className="dd">
+      <header className="dd-top">
+        <div className="dd-brand"><SouqLogo variant="white" className="dd-logo" /><span>Deal Desk</span></div>
+        <div className="dd-user">
+          <span className="dd-muted">{me.email}</span>
+          <button type="button" className="dd-link" onClick={signOut}>Sign out</button>
+        </div>
+      </header>
+
+      <main className="dd-main">
+        <div className="dd-chips" role="group" aria-label="Filter deals">
+          {chip("open", "Open")}{chip("needs", "Needs reply")}{chip("waiting", "Waiting on them")}
+          <span className="dd-chip-gap" aria-hidden />
+          {STAGES.map((s) => chip(s, STAGE_LABEL[s]))}{chip("all", "All")}
+        </div>
+
+        <div className="dd-bar">
+          <input ref={search} className="dd-input dd-search" type="search" placeholder="Search deals (press /)" aria-label="Search deals" value={q} onChange={(e) => setQ(e.target.value)} />
+          <label className="dd-check"><input type="checkbox" checked={mine} onChange={(e) => setMine(e.target.checked)} />Mine only</label>
+          <select className="dd-input dd-sort" aria-label="Sort deals" value={sort} onChange={(e) => setSort(e.target.value as Sort)}>
+            {(Object.keys(SORTS) as Sort[]).map((s) => <option key={s} value={s}>{SORTS[s]}</option>)}
+          </select>
+          <span className="dd-bar-space" />
+          <details className="dd-menu" ref={menu}>
+            <summary className="dd-btn dd-btn-quiet">More</summary>
+            <div className="dd-menu-list">
+              <button type="button" onClick={async () => { closeMenu(); setNotice((await copyText(agendaText(scoped))) ? "Deal review rundown copied. Paste it anywhere." : "Couldn't copy. Try again."); }}>
+                Copy deal review rundown<small>Overdue, needs reply, waiting, as text</small>
+              </button>
+              <button type="button" onClick={() => { closeMenu(); downloadCsv(shown); }}>
+                Download this view<small>The deals listed now, as a spreadsheet</small>
+              </button>
+              <button type="button" disabled={pulling} onClick={() => { closeMenu(); pull(); }}>
+                {pulling ? "Checking Asana…" : "Pull from Asana"}<small>Add cards the desk doesn't have yet</small>
+              </button>
+            </div>
+          </details>
+          <button type="button" className="dd-btn dd-btn-primary" onClick={() => setAdding(true)}>Add deal</button>
+        </div>
+
+        {notice && <p className="dd-notice" role="status">{notice}</p>}
+        {error && <p className="dd-alert" role="alert">{error} <button type="button" className="dd-link" onClick={load}>Reload</button></p>}
+
+        {dueSoon.length > 0 && (
+          <section className="dd-due" aria-label="Deadlines">
+            <h2>Overdue, due in the next two weeks, or time to revisit</h2>
+            <ul>
+              {dueSoon.map((d) => (
+                <li key={d.id}>
+                  <button type="button" onClick={() => setOpenId(d.id)}>
+                    <span className={isOverdue(d) ? "dd-date dd-late" : "dd-date"}>{dueLabel(d)}</span>
+                    <strong>{d.company}</strong>
+                    <span className="dd-muted">{[money(d.amount), d.ask].filter(Boolean).join(" ")}</span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </section>
+        )}
+
+        {deals === null && !error && <p className="dd-muted dd-empty">Loading deals…</p>}
+        {deals && deals.length === 0 && (
+          <div className="dd-empty">
+            <p>No deals on the desk yet.</p>
+            <p className="dd-muted">Add the first one, or pull the open cards in from Asana.</p>
+            <p className="dd-empty-actions">
+              <button type="button" className="dd-btn dd-btn-primary" onClick={() => setAdding(true)}>Add deal</button>
+              <button type="button" className="dd-btn" onClick={pull} disabled={pulling}>{pulling ? "Checking Asana…" : "Pull from Asana"}</button>
+            </p>
+          </div>
+        )}
+        {deals && deals.length > 0 && shown.length === 0 && (
+          <p className="dd-muted dd-empty">No deals match this view. <button type="button" className="dd-link" onClick={() => { setFilter("all"); setQ(""); setMine(false); }}>Show all deals</button></p>
+        )}
+
+        {shown.length > 0 && (
+          <>
+            <p className="dd-count dd-muted">
+              {shown.length} {shown.length === 1 ? "deal" : "deals"}{total(shown) > 0 && <> · <strong>{money(total(shown))}</strong> across the ones with an amount</>}
+            </p>
+            <div className="dd-table">
+              <div className="dd-row dd-head" aria-hidden="true">
+                <span>Company</span><span className="dd-num">Amount</span><span>Stage</span><span>Whose move</span><span>Deadline</span><span>Owner</span><span>Next step</span>
+              </div>
+              {shown.map((d) => (
+                <div key={d.id} className="dd-row dd-deal" onClick={() => setOpenId(d.id)}>
+                  <span className="dd-co">
+                    <button type="button" className="dd-open" onClick={(e) => { e.stopPropagation(); setOpenId(d.id); }}>{d.company}</button>
+                    <small>{[d.ask, KIND_LABEL[d.kind], isQuiet(d) && `quiet ${daysSince(d.updated_at)} days`].filter(Boolean).join(" · ")}</small>
+                  </span>
+                  <span className="dd-num" data-label="Amount">{d.amount != null ? money(d.amount) : <span className="dd-muted">n/a</span>}</span>
+                  <span><em className={`dd-tag dd-s-${d.stage}`}>{STAGE_LABEL[d.stage]}</em></span>
+                  <span data-label="Whose move">
+                    {isOpen(d) ? (
+                      <button
+                        type="button" className={`dd-ball dd-ball-${d.ball}`}
+                        title={d.ball === "souq" ? "Click once we've replied" : "Click when they've come back to us"}
+                        onClick={(e) => { e.stopPropagation(); flip(d); }}
+                      >
+                        {d.ball === "souq" ? "Needs reply" : "Waiting on them"}
+                      </button>
+                    ) : <span className="dd-muted">n/a</span>}
+                  </span>
+                  <span data-label={d.stage === "passed" ? "Revisit" : "Deadline"} className={isOverdue(d) ? "dd-late" : undefined}>{d.due ? dueLabel(d) : <span className="dd-muted">None</span>}</span>
+                  <span data-label="Owner">{firstName(d.owner)}</span>
+                  <span data-label="Next step" className="dd-next">{d.next_step || <span className="dd-muted">Not set</span>}</span>
+                </div>
+              ))}
+            </div>
+            <p className="dd-hint dd-muted">Click a deal to open it. Click "Needs reply" or "Waiting on them" to hand the move to the other side.</p>
+          </>
+        )}
+      </main>
+
+      {openId && (
+        <DealPanel
+          key={openId} id={openId} me={me} ids={shownIds} onGo={setOpenId} onClose={() => setOpenId(null)} onAuth={onSignedOut}
+          onSaved={(d, msg) => { put(d); if (msg) setNotice(msg); }}
+        />
+      )}
+      {adding && (
+        <AddDeal
+          me={me} deals={deals || []} onClose={() => setAdding(false)} onAuth={onSignedOut}
+          onOpen={(id) => { setAdding(false); setOpenId(id); }}
+          onAdded={(d) => { setDeals((all) => [d, ...(all || [])]); setAdding(false); setOpenId(d.id); }}
+        />
+      )}
+    </div>
+  );
+}
+
+// ---- Shared pieces -----------------------------------------------------------------
+
+function Field({ label, error, wide, hint, children }: { label: string; error?: string; wide?: boolean; hint?: ReactNode; children: ReactNode }) {
+  return (
+    <div className={wide ? "dd-field dd-wide" : "dd-field"}>
+      <label>
+        <span>{label}</span>
+        {children}
+      </label>
+      {hint}
+      {error && <small className="dd-late" role="alert">{error}</small>}
+    </div>
+  );
+}
+
+function Panel({ title, tools, onClose, children }: { title: string; tools?: ReactNode; onClose: () => void; children: ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null);
+  // Set up once per panel, so re-renders (every autosave) never pull focus away from the box being typed in.
+  const close = useRef(onClose);
+  close.current = onClose;
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && close.current();
+    window.addEventListener("keydown", onKey);
+    const prev = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    if (!ref.current?.contains(document.activeElement)) ref.current?.focus();
+    return () => { window.removeEventListener("keydown", onKey); document.body.style.overflow = prev; };
+  }, []);
+  return (
+    <div className="dd-scrim" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+      <div className="dd-panel" role="dialog" aria-modal="true" aria-label={title} tabIndex={-1} ref={ref}>
+        <div className="dd-panel-top">
+          <h2>{title}</h2>
+          <div className="dd-panel-tools">{tools}<button type="button" className="dd-link" onClick={onClose}>Close</button></div>
+        </div>
+        {children}
+      </div>
+    </div>
+  );
+}
+
+/**
+ * A text box that saves itself when you leave it (or press Enter, for one-line
+ * boxes). If the save is refused, the reason shows underneath and what you
+ * typed stays put.
+ */
+function AutoText({ label, name, value, onSave, wide, type = "text", rows, placeholder, hint }: {
+  label: string; name: keyof Deal; value: string | number | null; onSave: (patch: Patch) => Promise<FieldErrors | null>;
+  wide?: boolean; type?: string; rows?: number; placeholder?: string; hint?: ReactNode;
+}) {
+  const shownValue = value == null ? "" : typeof value === "number" ? value.toLocaleString("en-US") : String(value);
+  const [v, setV] = useState(shownValue);
+  const [err, setErr] = useState("");
+  useEffect(() => { setV(shownValue); setErr(""); }, [shownValue]);
+
+  async function commit() {
+    if (v.trim() === shownValue.trim()) return setErr("");
+    const errors = await onSave({ [name]: v });
+    setErr(errors ? errors[name] || errors._ || "" : "");
+  }
+  const common = { className: "dd-input", value: v, placeholder, onChange: (e: { target: { value: string } }) => setV(e.target.value), onBlur: commit };
+  return (
+    <Field label={label} error={err} wide={wide} hint={hint}>
+      {rows
+        ? <textarea {...common} rows={rows} />
+        : <input {...common} type={type} onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); (e.target as HTMLInputElement).blur(); } }} />}
+    </Field>
+  );
+}
+
+// ---- One deal ----------------------------------------------------------------------
+
+function DealPanel({ id, me, ids, onGo, onClose, onSaved, onAuth }: {
+  id: string; me: Me; ids: string[]; onGo: (id: string) => void; onClose: () => void; onSaved: (d: Deal, notice?: string) => void; onAuth: () => void;
+}) {
+  const [deal, setDeal] = useState<Deal | null>(null);
+  const [events, setEvents] = useState<DealEvent[]>([]);
+  const [error, setError] = useState("");
+  const [status, setStatus] = useState<"" | "saving" | "saved">("");
+  const [note, setNote] = useState("");
+  const [passing, setPassing] = useState(false);
+  const [passWhy, setPassWhy] = useState("");
+  const [passRevisit, setPassRevisit] = useState("");
+  const [draft, setDraft] = useState<{ subject: string; body: string; to: string | null } | null>(null);
+  const [drafting, setDrafting] = useState(false);
+  const [copied, setCopied] = useState("");
+
+  const fail = useCallback((e: unknown): FieldErrors => {
+    const err = e as ApiError;
+    setStatus("");
+    if (err.status === 401) { onAuth(); return {}; }
+    const fields = (err.data?.errors || {}) as FieldErrors;
+    // A refused field shows its reason under the box; anything else shows at the top.
+    if (!Object.keys(fields).length) setError(err.message);
+    return { _: err.message, ...fields };
+  }, [onAuth]);
+
+  useEffect(() => {
+    let live = true;
+    api<{ deal: Deal; events: DealEvent[] }>(`deals/${id}`)
+      .then((r) => { if (live) { setDeal(r.deal); setEvents(r.events); } })
+      .catch((e) => live && fail(e));
+    return () => { live = false; };
+  }, [id, fail]);
+
+  const save = useCallback(async (patch: Patch): Promise<FieldErrors | null> => {
+    setStatus("saving");
+    setError("");
+    try {
+      const r = await api<{ deal: Deal; events: DealEvent[]; asana: string }>(`deals/${id}`, "PATCH", patch);
+      setDeal(r.deal);
+      setEvents(r.events);
+      setStatus("saved");
+      onSaved(r.deal, r.asana === "failed" ? "Saved here, but the Asana card didn't update. Move it by hand." : undefined);
+      return null;
+    } catch (e) { return fail(e); }
+  }, [id, onSaved, fail]);
+
+  // Step through the list with the arrow keys (when not typing).
+  const at = ids.indexOf(id);
+  const prev = at > 0 ? ids[at - 1] : null;
+  const next = at >= 0 && at < ids.length - 1 ? ids[at + 1] : null;
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (typing(e.target) || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key === "ArrowLeft" && prev) onGo(prev);
+      if (e.key === "ArrowRight" && next) onGo(next);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [prev, next, onGo]);
+
+  function pickStage(stage: Stage) {
+    if (!deal || stage === deal.stage) return;
+    if (stage === "passed") { setPassing(true); setPassRevisit(""); setPassWhy(""); return; }
+    // While Asana is in use, moving a card to "Documents requested" emails the founder their upload link.
+    if (stage === "documents" && deal.asana_gid && !window.confirm("Moving this deal to Documents emails the founder their document upload link. Send it now?")) return;
+    setPassing(false);
+    save({ stage });
+  }
+  async function confirmPass(e: FormEvent) {
+    e.preventDefault();
+    const errors = await save({ stage: "passed", due: passRevisit || null });
+    if (errors) return;
+    if (passWhy.trim()) await postNote(`Passed: ${passWhy.trim()}`);
+    setPassing(false);
+  }
+
+  async function postNote(text: string) {
+    try {
+      setEvents((await api<{ events: DealEvent[] }>(`deals/${id}/notes`, "POST", { text })).events);
+      setError("");
+      return true;
+    } catch (e) { fail(e); return false; }
+  }
+  async function addNote(e: { preventDefault(): void }) {
+    e.preventDefault();
+    if (note.trim() && (await postNote(note))) setNote("");
+  }
+
+  async function writeDraft() {
+    setDrafting(true);
+    setError("");
+    try {
+      setDraft(await api("deals/" + id + "/draft", "POST", { today: today() }));
+    } catch (e) { fail(e); }
+    setDrafting(false);
+  }
+  const flash = (what: string) => { setCopied(what); setTimeout(() => setCopied(""), 2500); };
+
+  const tools = (
+    <>
+      {status && <span className="dd-status" role="status">{status === "saving" ? "Saving…" : "Saved"}</span>}
+      {ids.length > 1 && at >= 0 && (
+        <span className="dd-steps">
+          <button type="button" className="dd-link" disabled={!prev} onClick={() => prev && onGo(prev)} aria-label="Previous deal">Prev</button>
+          <span className="dd-muted">{at + 1} of {ids.length}</span>
+          <button type="button" className="dd-link" disabled={!next} onClick={() => next && onGo(next)} aria-label="Next deal">Next</button>
+        </span>
+      )}
+    </>
+  );
+
+  return (
+    <Panel title={deal?.company || "Deal"} tools={tools} onClose={onClose}>
+      {!deal && !error && <p className="dd-muted">Loading…</p>}
+      {error && <p className="dd-alert" role="alert">{error}</p>}
+      {deal && (
+        <>
+          <p className="dd-links">
+            {deal.drive_url && <a href={deal.drive_url} target="_blank" rel="noreferrer">Drive folder</a>}
+            {deal.asana_url && <a href={deal.asana_url} target="_blank" rel="noreferrer">Asana card</a>}
+            {deal.contact_email && <a href={`mailto:${deal.contact_email}`}>Email {deal.contact_name?.split(" ")[0] || "contact"}</a>}
+            <button type="button" className="dd-link" onClick={async () => (await copyText(window.location.href)) && flash("link")}>{copied === "link" ? "Link copied" : "Copy link to this deal"}</button>
+          </p>
+
+          <div className="dd-block">
+            <span className="dd-label" id="dd-stage-label">Stage</span>
+            <div className="dd-stages" role="group" aria-labelledby="dd-stage-label">
+              {STAGES.map((s) => (
+                <button key={s} type="button" aria-pressed={deal.stage === s} className="dd-stage" onClick={() => pickStage(s)}>{STAGE_LABEL[s]}</button>
+              ))}
+            </div>
+            {passing && (
+              <form className="dd-pass" onSubmit={confirmPass}>
+                <Field label="Why are we passing? (saved as a note)" wide>
+                  <textarea className="dd-input" rows={2} autoFocus value={passWhy} onChange={(e) => setPassWhy(e.target.value)} placeholder="Too much debt. Come back in 6 to 12 months if it comes down." />
+                </Field>
+                <Field label="Revisit on (optional)">
+                  <input className="dd-input" type="date" value={passRevisit} onChange={(e) => setPassRevisit(e.target.value)} />
+                </Field>
+                <div className="dd-actions">
+                  <button type="submit" className="dd-btn dd-btn-primary">Mark as passed</button>
+                  <button type="button" className="dd-link" onClick={() => setPassing(false)}>Cancel</button>
+                </div>
+              </form>
+            )}
+          </div>
+
+          {isOpen(deal) && (
+            <div className="dd-block">
+              <span className="dd-label" id="dd-ball-label">Whose move</span>
+              <div className="dd-seg" role="group" aria-labelledby="dd-ball-label">
+                <button type="button" aria-pressed={deal.ball === "souq"} onClick={() => deal.ball !== "souq" && save({ ball: "souq" })}>Ours: needs reply</button>
+                <button type="button" aria-pressed={deal.ball === "them"} onClick={() => deal.ball !== "them" && save({ ball: "them" })}>Theirs: waiting on them</button>
+              </div>
+            </div>
+          )}
+
+          <div className="dd-grid">
+            <AutoText label="Next step" name="next_step" value={deal.next_step} onSave={save} wide placeholder="What happens next, and who does it" />
+            <Field label="Owner">
+              <select className="dd-input" value={deal.owner ?? ""} onChange={(e) => save({ owner: e.target.value || null })}>
+                <option value="">Unassigned</option>
+                {me.team.map((t) => <option key={t} value={t}>{firstName(t)}</option>)}
+              </select>
+            </Field>
+            <Field
+              label={deal.stage === "passed" ? "Revisit on" : "Deadline"}
+              hint={
+                <span className="dd-quick">
+                  {([["3 days", 3], ["1 week", 7], ["2 weeks", 14]] as const).map(([l, n]) => <button key={n} type="button" onClick={() => save({ due: inDays(n) })}>{l}</button>)}
+                  {deal.due && <button type="button" onClick={() => save({ due: null })}>Clear</button>}
+                </span>
+              }
+            >
+              <input className="dd-input" type="date" value={deal.due ?? ""} onChange={(e) => save({ due: e.target.value || null })} />
+            </Field>
+            <AutoText label="Amount" name="amount" value={deal.amount} onSave={save} placeholder="75k, 1.2m or 80000" />
+            <AutoText label="What they want" name="ask" value={deal.ask} onSave={save} placeholder="Revolving goods line" />
+            <AutoText label="Summary" name="summary" value={deal.summary} onSave={save} wide rows={5} placeholder="The numbers that matter, open questions, how we got here" />
+          </div>
+
+          <details className="dd-more">
+            <summary>Company and contact details</summary>
+            <div className="dd-grid">
+              <AutoText label="Company" name="company" value={deal.company} onSave={save} />
+              <AutoText label="Legal name" name="legal_name" value={deal.legal_name} onSave={save} />
+              <AutoText label="Contact" name="contact_name" value={deal.contact_name} onSave={save} />
+              <AutoText label="Contact email" name="contact_email" value={deal.contact_email} onSave={save} type="email" />
+              <Field label="Type">
+                <select className="dd-input" value={deal.kind} onChange={(e) => save({ kind: e.target.value })}>
+                  {(Object.keys(KIND_LABEL) as Kind[]).map((k) => <option key={k} value={k}>{KIND_LABEL[k]}</option>)}
+                </select>
+              </Field>
+              <AutoText label="Drive folder link" name="drive_url" value={deal.drive_url} onSave={save} placeholder="https://drive.google.com/…" />
+            </div>
+            <p className="dd-muted dd-small">Added {when(deal.created_at)}{deal.source !== "manual" ? ` from ${deal.source === "website" ? "a website application" : deal.source}` : ""}.</p>
+          </details>
+
+          <section className="dd-draft">
+            <div className="dd-draft-top">
+              <h3>Follow-up email</h3>
+              <button type="button" className="dd-btn" onClick={writeDraft} disabled={drafting}>{drafting ? "Writing…" : draft ? "Write another" : "Draft a follow-up"}</button>
+            </div>
+            {!draft && !drafting && <p className="dd-muted dd-small">Claude writes a reply from this deal's details and notes. Nothing is sent: you copy it or open it in your email.</p>}
+            {draft && (
+              <>
+                <input className="dd-input" aria-label="Subject" value={draft.subject} onChange={(e) => setDraft({ ...draft, subject: e.target.value })} placeholder="Subject" />
+                <textarea className="dd-input" aria-label="Email" rows={9} value={draft.body} onChange={(e) => setDraft({ ...draft, body: e.target.value })} />
+                <div className="dd-actions">
+                  <button type="button" className="dd-btn dd-btn-primary" onClick={async () => (await copyText(`${draft.subject ? `Subject: ${draft.subject}\n\n` : ""}${draft.body}`)) && flash("draft")}>{copied === "draft" ? "Copied" : "Copy"}</button>
+                  <a className="dd-btn" href={`mailto:${draft.to || ""}?subject=${encodeURIComponent(draft.subject)}&body=${encodeURIComponent(draft.body)}`}>Open in email</a>
+                  <button type="button" className="dd-link" onClick={async () => { if (await postNote(`Follow-up drafted:\n${draft.subject ? `${draft.subject}\n\n` : ""}${draft.body}`)) setDraft(null); }}>Save to notes</button>
+                  <button type="button" className="dd-link" onClick={() => setDraft(null)}>Discard</button>
+                </div>
+              </>
+            )}
+          </section>
+
+          <section className="dd-history">
+            <h3>Notes and history</h3>
+            <form onSubmit={addNote} className="dd-note">
+              <textarea
+                className="dd-input" rows={2} placeholder="Add a note (Cmd or Ctrl + Enter to save)" aria-label="Add a note" value={note}
+                onChange={(e) => setNote(e.target.value)}
+                onKeyDown={(e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) addNote(e); }}
+              />
+              <button type="submit" className="dd-btn" disabled={!note.trim()}>Add note</button>
+            </form>
+            <ol>
+              {events.map((ev) => (
+                <li key={ev.id} className={ev.kind === "note" ? "dd-ev dd-ev-note" : "dd-ev"}>
+                  <p>{ev.text}</p>
+                  <small className="dd-muted">{ev.who.includes("@") ? firstName(ev.who) : ev.who} · {when(ev.at)}</small>
+                </li>
+              ))}
+            </ol>
+          </section>
+        </>
+      )}
+    </Panel>
+  );
+}
+
+// ---- Add a deal --------------------------------------------------------------------
+
+const norm = (s: string) => s.toLowerCase().replace(/\b(llc|inc|co|corp|ltd|the)\b|[^a-z0-9]/g, "");
+
+function AddDeal({ me, deals, onClose, onAdded, onOpen, onAuth }: {
+  me: Me; deals: Deal[]; onClose: () => void; onAdded: (d: Deal) => void; onOpen: (id: string) => void; onAuth: () => void;
+}) {
+  const [f, setF] = useState({ company: "", amount: "", ask: "", next_step: "", owner: me.email, due: "", ball: "souq", kind: "capital", contact_name: "", contact_email: "" });
+  const [errors, setErrors] = useState<FieldErrors>({});
+  const [error, setError] = useState("");
+  const [saving, setSaving] = useState(false);
+  const set = (k: keyof typeof f) => (e: { target: { value: string } }) => setF({ ...f, [k]: e.target.value });
+
+  // Catch the same company being added twice.
+  const twins = useMemo(() => {
+    const n = norm(f.company);
+    return n.length < 3 ? [] : deals.filter((d) => { const m = norm(d.company); return m === n || (n.length >= 5 && (m.includes(n) || n.includes(m))); }).slice(0, 3);
+  }, [f.company, deals]);
+
+  async function submit(e: FormEvent) {
+    e.preventDefault();
+    setSaving(true);
+    setError("");
+    setErrors({});
+    try {
+      onAdded((await api<{ deal: Deal }>("deals", "POST", f)).deal);
+    } catch (err) {
+      const a = err as ApiError;
+      if (a.status === 401) return onAuth();
+      setError(a.message);
+      setErrors(a.data?.errors || {});
+      setSaving(false);
+    }
+  }
+
+  return (
+    <Panel title="Add a deal" onClose={onClose}>
+      <p className="dd-muted">Only the company name is needed. Fill in the rest now or later.</p>
+      {error && <p className="dd-alert" role="alert">{error}</p>}
+      <form onSubmit={submit}>
+        <div className="dd-grid">
+          <Field label="Company" error={errors.company} wide>
+            <input className="dd-input" value={f.company} onChange={set("company")} autoFocus required />
+          </Field>
+          {twins.length > 0 && (
+            <p className="dd-notice dd-wide">
+              Already on the desk: {twins.map((d, i) => <span key={d.id}>{i > 0 && ", "}<button type="button" className="dd-link" onClick={() => onOpen(d.id)}>{d.company} ({STAGE_LABEL[d.stage]})</button></span>)}
+            </p>
+          )}
+          <Field label="Amount" error={errors.amount}><input className="dd-input" value={f.amount} onChange={set("amount")} placeholder="75k, 1.2m or 80000" inputMode="decimal" /></Field>
+          <Field label="What they want" error={errors.ask}><input className="dd-input" value={f.ask} onChange={set("ask")} placeholder="Revolving goods line" /></Field>
+          <Field label="Next step" error={errors.next_step} wide><input className="dd-input" value={f.next_step} onChange={set("next_step")} placeholder="What happens next, and who does it" /></Field>
+          <Field label="Owner" error={errors.owner}>
+            <select className="dd-input" value={f.owner} onChange={set("owner")}>
+              <option value="">Unassigned</option>
+              {me.team.map((t) => <option key={t} value={t}>{firstName(t)}</option>)}
+            </select>
+          </Field>
+          <Field label="Deadline" error={errors.due}><input className="dd-input" type="date" value={f.due} onChange={set("due")} /></Field>
+          <Field label="Whose move" error={errors.ball}>
+            <select className="dd-input" value={f.ball} onChange={set("ball")}>
+              <option value="souq">Ours (needs reply)</option>
+              <option value="them">Theirs (waiting on them)</option>
+            </select>
+          </Field>
+          <Field label="Type" error={errors.kind}>
+            <select className="dd-input" value={f.kind} onChange={set("kind")}>
+              {(Object.keys(KIND_LABEL) as Kind[]).map((k) => <option key={k} value={k}>{KIND_LABEL[k]}</option>)}
+            </select>
+          </Field>
+          <Field label="Contact" error={errors.contact_name}><input className="dd-input" value={f.contact_name} onChange={set("contact_name")} /></Field>
+          <Field label="Contact email" error={errors.contact_email}><input className="dd-input" type="email" value={f.contact_email} onChange={set("contact_email")} /></Field>
+        </div>
+        <div className="dd-actions">
+          <button type="submit" className="dd-btn dd-btn-primary" disabled={saving || !f.company.trim()}>{saving ? "Adding…" : "Add deal"}</button>
+          <button type="button" className="dd-link" onClick={onClose}>Cancel</button>
+        </div>
+      </form>
+    </Panel>
+  );
+}

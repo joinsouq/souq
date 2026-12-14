@@ -10,7 +10,9 @@
     "pages:dev": "pnpm --filter @workspace/souq-capital run build && wrangler pages dev artifacts/souq-capital/dist/public",
     "pages:deploy": "pnpm --filter @workspace/souq-capital run build && wrangler pages deploy artifacts/souq-capital/dist/public",
     "jobs:deploy": "wrangler deploy -c jobs/wrangler.toml",
-    "jobs:logs": "wrangler tail souq-jobs"
+    "jobs:logs": "wrangler tail souq-jobs",
+    "deals:migrate": "wrangler d1 migrations apply souq-deals --remote",
+    "test": "node --test tests/*.test.mjs"
   },
   "private": true,
   "devDependencies": {

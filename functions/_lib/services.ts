@@ -3,6 +3,7 @@
 // links for the document upload page. Nothing here runs in the browser.
 
 import { createHmac, timingSafeEqual } from "node:crypto";
+import type { AsanaCard, Stage } from "./deals.js";
 
 const env = (k: string) => {
   const v = process.env[k];
@@ -332,8 +333,72 @@ export const comment = (taskGid: string, text: string) => asana(`/tasks/${taskGi
 export const moveTo = (taskGid: string, section: string) => asana(`/sections/${section}/addTask`, "POST", { task: taskGid });
 export const setWaitingOn = (taskGid: string, who: "Founder" | "Souq") =>
   asana(`/tasks/${taskGid}`, "PUT", { custom_fields: { [CF.waitingOn.gid]: CF.waitingOn.options[who] } });
-export const getTask = (taskGid: string) =>
-  asana(`/tasks/${taskGid}?opt_fields=name,notes,permalink_url,memberships.section.gid,memberships.section.name,memberships.project.gid`);
+const TASK_FIELDS = "name,notes,permalink_url,completed,memberships.section.gid,memberships.section.name,memberships.project.gid,custom_fields.gid,custom_fields.enum_value.gid";
+export const getTask = (taskGid: string) => asana(`/tasks/${taskGid}?opt_fields=${TASK_FIELDS}`);
+
+// ---------------------------------------------------------------- Deal Desk
+// The desk (joinsouq.com/admin) is where deals are tracked. Until Asana is
+// retired, each website application still has a Customer Pipeline card, and
+// these keep the two in step.
+
+const PARKED_SECTION = "1218558190765255";
+
+type AsanaTask = {
+  gid: string; name?: string; notes?: string; permalink_url?: string; completed?: boolean;
+  memberships?: { section?: { gid: string; name?: string }; project?: { gid: string } }[];
+  custom_fields?: { gid: string; enum_value?: { gid: string } | null }[];
+};
+
+/** An Asana task as the desk reads it (see _lib/deals.ts). */
+export function cardFrom(task: AsanaTask): AsanaCard {
+  const project = process.env.ASANA_PROJECT_ID;
+  const section = (task.memberships?.find((m) => m.project?.gid === project) || task.memberships?.[0])?.section;
+  const field = (gid: string) => task.custom_fields?.find((f) => f.gid === gid)?.enum_value?.gid;
+  const path = Object.entries(CF.path.options).find(([, gid]) => gid === field(CF.path.gid))?.[0];
+  const waiting = field(CF.waitingOn.gid);
+  return {
+    gid: task.gid,
+    name: String(task.name || ""),
+    notes: task.notes,
+    url: task.permalink_url,
+    sectionGid: section?.gid,
+    sectionName: section?.name,
+    path,
+    waitingOn: waiting === CF.waitingOn.options.Founder ? "Founder" : waiting === CF.waitingOn.options.Souq ? "Souq" : undefined,
+    completed: task.completed,
+  };
+}
+
+/** Every card in Customer Pipeline, open or not. */
+export async function listPipelineCards(): Promise<AsanaCard[]> {
+  const out: AsanaCard[] = [];
+  let offset = "";
+  do {
+    const res = await fetch(
+      `https://app.asana.com/api/1.0/projects/${env("ASANA_PROJECT_ID")}/tasks?limit=100&opt_fields=${TASK_FIELDS}${offset ? `&offset=${offset}` : ""}`,
+      { headers: { Authorization: `Bearer ${env("ASANA_TOKEN")}`, Accept: "application/json" } },
+    );
+    if (!res.ok) throw new Error(`Asana ${res.status}: ${await res.text()}`);
+    const page = (await res.json()) as { data: AsanaTask[]; next_page?: { offset?: string } | null };
+    out.push(...page.data.map(cardFrom));
+    offset = page.next_page?.offset || "";
+  } while (offset);
+  return out;
+}
+
+/** The Customer Pipeline column for a desk stage. */
+export async function sectionForStage(stage: Stage): Promise<string> {
+  switch (stage) {
+    case "new": return SECTIONS.new;
+    case "intro": return SECTIONS.introCall;
+    case "proposal": return SECTIONS.proposal;
+    case "documents": return ensureDocsRequestedSection();
+    case "underwriting": return SECTIONS.diligence;
+    case "closing": return ensureSigningSection();
+    case "live": return SECTIONS.live;
+    case "passed": return PARKED_SECTION;
+  }
+}
 export const getStory = (storyGid: string) =>
   asana(`/stories/${storyGid}?opt_fields=text,resource_subtype,created_by.name`) as Promise<{
     text?: string; resource_subtype?: string; created_by?: { name?: string };

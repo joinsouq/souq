@@ -14,6 +14,7 @@ import {
 import { confirmationFor, sendEmail } from "../_lib/email.js";
 import { bindEnv } from "../_lib/env.js";
 import { enqueue, updateNotes } from "../_lib/jobs.js";
+import { syncCard, type Db } from "../_lib/deals.js";
 import { checkOfficeHours, BOOKING_URL } from "../_lib/officeHours.js";
 
 const BREAK = "\u0000break";
@@ -137,6 +138,16 @@ export const onRequest: PagesFunction<Record<string, string>> = async ({ request
     await updateNotes(task.gid, notes()).catch((e) => console.error("link update failed", e));
   }
   const tplUpload = form.id === "3pl-onboarding" ? uploadLink : "";
+
+  // The Deal Desk (joinsouq.com/admin) gets the deal too. If that fails the
+  // card is still in Asana, and "Pull from Asana" on the desk picks it up.
+  const deskDb = (env as unknown as { DB?: Db }).DB;
+  if (deskDb) {
+    await syncCard(deskDb, {
+      gid: task.gid, name: title, notes: notes(), url: task.url, path: form.id, waitingOn: "Souq",
+      sectionGid: officeHours?.qualified ? SECTIONS.introCall : SECTIONS.new,
+    }, "Website").catch((e) => console.error("deal desk add failed", e));
+  }
 
   // 3PL: the 3PL lead gets the brand's Drive folder (intake, cover sheet, and their uploads).
   // A sharing failure shouldn't fail the submission; it's noted on the card instead.
