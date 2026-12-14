@@ -11,8 +11,8 @@ compatibility_flags = ["nodejs_compat"]
 #   ASANA_PROJECT_ID, ASANA_ASSIGNEE_ID, RESEND_API_KEY, EMAIL_FROM,
 #   EMAIL_REPLY_TO, ANTHROPIC_API_KEY, ANTHROPIC_MODEL, UNDERWRITING_MODEL,
 #   SOUQ_FILTER_SKILL, SLACK_WEBHOOK_URL (jobs Worker only)
-# Deal Desk (/admin): GOOGLE_CLIENT_ID (the Google sign-in client) and
-#   ADMIN_EMAILS (who can sign in, comma-separated). See DEPLOY.md.
+# Deal Desk (/admin): ADMIN_EMAILS (who can sign in, comma-separated) and, for
+#   the Gmail connection, GOOGLE_CLIENT_SECRET. See DEPLOY.md.
 
 # Slow work (cover sheets, quick looks, underwriting) goes to this queue and
 # runs in the souq-jobs Worker (jobs/), which gets 15 minutes per job.

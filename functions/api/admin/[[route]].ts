@@ -9,6 +9,14 @@
 //   PATCH deals/:id          change a deal
 //   POST  deals/:id/notes    add a note
 //   POST  deals/:id/draft    Claude drafts a follow-up email (shown, never sent)
+//   GET   gmail/start        begin connecting the signed-in person's Gmail
+//   GET   gmail/callback     Google sends them back here
+//   POST  gmail/disconnect   forget the connection and that mailbox's threads
+//   POST  gmail/sync         check my mailbox now
+//   POST  gmail/draft        save a reply in my Gmail drafts (never sends)
+//   GET   inbox              my email threads waiting for a decision (private to me)
+//   POST  threads/:id/deal   add a thread as a new deal, or link it to an existing one
+//   POST  threads/:id/ignore not a deal
 //   POST  import-asana       bring the desk in line with Asana's Customer Pipeline: add
 //                            missing cards, and follow each card's column, waiting-on,
 //                            assignee and due date
@@ -20,8 +28,13 @@ import { bindEnv } from "../../_lib/env.js";
 import { adminList, isAdmin, verifyGoogleToken, newSession, readSession, cookieFrom, sessionCookie } from "../../_lib/adminAuth.js";
 import { listDeals, getDeal, createDeal, updateDeal, addNote, logEvent, syncCard, cleanInput, draftPrompt, parseDraft, DealError, type Db } from "../../_lib/deals.js";
 import { moveTo, setWaitingOn, sectionForStage, listPipelineCards, askClaude } from "../../_lib/services.js";
+import {
+  MailError, type MailConfig, authUrl, signState, readState, exchangeCode, accessToken, profileEmail, revoke, unseal,
+  getMailbox, listMailboxes, saveMailbox, deleteMailbox, listInbox, listDealThreads, inboxCount, linkThread, ignoreThread, saveGuess,
+  syncMailbox, guessPrompt, parseGuesses, saveDraft, ownsThread,
+} from "../../_lib/mail.js";
 
-type Env = { DB?: Db; GOOGLE_CLIENT_ID?: string; ADMIN_EMAILS?: string; INTAKE_SECRET?: string; ASANA_TOKEN?: string; [k: string]: unknown };
+type Env = { DB?: Db; GOOGLE_CLIENT_ID?: string; GOOGLE_CLIENT_SECRET?: string; ADMIN_EMAILS?: string; INTAKE_SECRET?: string; ASANA_TOKEN?: string; [k: string]: unknown };
 
 const json = (status: number, body: unknown, headers: Record<string, string> = {}) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", "cache-control": "no-store", ...headers } });
@@ -44,8 +57,36 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
   const team = adminList(env.ADMIN_EMAILS);
   const missing = [!env.GOOGLE_CLIENT_ID && "GOOGLE_CLIENT_ID", !team.length && "ADMIN_EMAILS", !secret && "INTAKE_SECRET", !env.DB && "the souq-deals database (DB)"].filter(Boolean);
 
+  // Email: needs the Google client's secret as well as its ID (see DEPLOY.md, "Email").
+  const mail: MailConfig | null = env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET && secret ? { clientId: env.GOOGLE_CLIENT_ID, clientSecret: env.GOOGLE_CLIENT_SECRET, secret } : null;
+  const teamDomains = [...new Set(team.map((e) => e.split("@")[1]))];
+  const mailReturn = `${url.origin}/api/admin/gmail/callback`;
+  const backToDesk = (result: string) => new Response(null, { status: 302, headers: { location: `/admin?mail=${result}`, "cache-control": "no-store" } });
+
   try {
     const body = method === "GET" ? {} : ((await request.json().catch(() => ({}))) as Record<string, unknown>);
+
+    // Google sends the person back here. This arrives from google.com, so the
+    // browser leaves our session cookie out; the signed "state" says who it is.
+    if (head === "gmail" && id === "callback" && method === "GET") {
+      const who = await readState(secret, url.searchParams.get("state"));
+      if (!who || !isAdmin(who, env.ADMIN_EMAILS) || !mail || !env.DB) return backToDesk("failed");
+      const code = url.searchParams.get("code");
+      if (!code) return backToDesk("cancelled");
+      try {
+        const tokens = await exchangeCode(fetch, mail, code, mailReturn);
+        // They must connect the mailbox they're signed in to the desk with, not another one.
+        if ((await profileEmail(fetch, tokens.accessToken)) !== who) {
+          await revoke(fetch, tokens.refreshToken);
+          return backToDesk("wrong-account");
+        }
+        await saveMailbox(env.DB, mail, who, tokens.refreshToken);
+        return backToDesk("connected");
+      } catch (e) {
+        console.error("gmail connect failed", who, e);
+        return backToDesk("failed");
+      }
+    }
 
     // ---- Sign-in ---------------------------------------------------------
     const session = await readSession(cookieFrom(request.headers.get("cookie")), secret);
@@ -54,7 +95,7 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
     if (head === "me" && method === "GET") {
       if (missing.length) return json(503, { error: "The Deal Desk isn't set up yet.", missing });
       if (!me) return json(401, { clientId: env.GOOGLE_CLIENT_ID });
-      return json(200, { email: me, team });
+      return json(200, { email: me, team, mail: await mailStatus(env.DB, me, Boolean(mail)) });
     }
     if (head === "session" && method === "POST") {
       if (missing.length) return json(503, { error: "The Deal Desk isn't set up yet.", missing });
@@ -78,11 +119,11 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
       if (method === "POST") return json(201, { deal: await createDeal(db, cleanInput(body, team), me) });
     }
     if (head === "deals" && id && !tail) {
-      if (method === "GET") return json(200, await getDeal(db, id));
+      if (method === "GET") return json(200, { ...(await getDeal(db, id)), threads: await dealThreads(db, id, me) });
       if (method === "PATCH") {
         const { deal, changed } = await updateDeal(db, id, cleanInput(body, team), me);
         const asana = await mirrorToAsana(db, deal, changed, Boolean(env.ASANA_TOKEN));
-        return json(200, { ...(await getDeal(db, id)), asana });
+        return json(200, { ...(await getDeal(db, id)), threads: await dealThreads(db, id, me), asana });
       }
     }
     if (head === "deals" && id && tail === "notes" && method === "POST") return json(201, { events: await addNote(db, id, body.text, me) });
@@ -100,6 +141,81 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
       }
       if (!text) return json(503, { error: "Claude isn't connected on this site, so drafts are off." });
       return json(200, { ...parseDraft(text), to: deal.contact_email });
+    }
+
+    // ---- Email ---------------------------------------------------------------
+    if (head === "gmail" && id === "start" && method === "GET") {
+      if (!mail) return backToDesk("setup");
+      return new Response(null, { status: 302, headers: { location: authUrl(mail, mailReturn, await signState(secret, me), me), "cache-control": "no-store" } });
+    }
+    if (head === "gmail" || head === "inbox" || head === "threads") {
+      if (!mail) return json(503, { error: "Email isn't set up on this site yet." });
+      const box = await getMailbox(db, me);
+
+      if (head === "gmail" && id === "disconnect" && method === "POST") {
+        if (box) {
+          await revoke(fetch, await unseal(mail.secret, box.token).catch(() => ""));
+          await deleteMailbox(db, me);
+        }
+        return json(200, { mail: await mailStatus(db, me, true) });
+      }
+      if (!box) return json(409, { error: "Connect your Gmail first.", connect: true });
+
+      try {
+        if (head === "gmail" && id === "sync" && method === "POST") {
+          const deals = await listDeals(db);
+          const r = await syncMailbox(db, fetch, mail, box, deals, teamDomains);
+          // New mail on a linked thread hands the move over, on the desk and (while it's in use) on the Asana card.
+          let moved = 0;
+          for (const m of r.moves) {
+            const deal = deals.find((d) => d.id === m.dealId);
+            if (!deal || deal.stage === "passed" || deal.stage === "rejected" || deal.stage === "live") continue;
+            await logEvent(db, deal.id, "Email", m.text);
+            if (deal.ball === m.ball) continue;
+            const { deal: after, changed } = await updateDeal(db, deal.id, { ball: m.ball }, "Email");
+            deal.ball = m.ball;
+            await mirrorToAsana(db, after, changed, Boolean(env.ASANA_TOKEN));
+            moved++;
+          }
+          // Claude's first read of what's new in the Inbox: which threads look like deals.
+          if (r.queued.length) {
+            const { system, user } = guessPrompt(r.queued);
+            const guesses = parseGuesses((await askClaude(system, user).catch(() => null)) || "", r.queued.length);
+            for (const [i, g] of guesses.entries()) if (g) await saveGuess(db, me, r.queued[i].thread_id, g.deal ? "deal" : "not", g.company, g.why);
+          }
+          return json(200, { queued: r.queued.length, linked: r.linked, moved, more: r.more, mail: await mailStatus(db, me, true) });
+        }
+        if (head === "gmail" && id === "draft" && method === "POST") {
+          const { deal } = await getDeal(db, String(body.deal_id || ""));
+          const subject = String(body.subject || "").trim().slice(0, 300);
+          const text = String(body.body || "").trim();
+          if (!text || text.length > 20000) return json(400, { error: "Write the email first." });
+          const saved = await saveDraft(db, fetch, mail, box, { to: deal.contact_email || "", subject: subject || `Following up: ${deal.company}`, body: text, dealId: deal.id });
+          await logEvent(db, deal.id, me, saved.replied ? "Saved a reply to Gmail drafts" : "Saved a new email to Gmail drafts");
+          return json(200, saved);
+        }
+        if (head === "inbox" && method === "GET") return json(200, { threads: (await listInbox(db, me)).map(publicThread) });
+        if (head === "threads" && id && tail === "ignore" && method === "POST") {
+          await ignoreThread(db, me, id);
+          return json(200, { ok: true });
+        }
+        if (head === "threads" && id && tail === "deal" && method === "POST") {
+          // Only your own mail, and checked first so a refused request never leaves a stray deal behind.
+          if (!(await ownsThread(db, me, id))) return json(404, { error: "That email isn't in your Inbox any more." });
+          let dealId = String(body.deal_id || "");
+          if (dealId) await getDeal(db, dealId);
+          else dealId = (await createDeal(db, cleanInput(body.deal, team), me, { source: "email" })).id;
+          await linkThread(db, me, id, dealId);
+          return json(201, await getDeal(db, dealId));
+        }
+      } catch (e) {
+        if (e instanceof MailError && e.kind === "reconnect") {
+          await db.prepare("UPDATE mailboxes SET error = ? WHERE email = ?").bind("reconnect", me).run();
+          return json(409, { error: "Gmail needs connecting again.", connect: true });
+        }
+        if (e instanceof MailError) return json(e.kind === "missing" ? 404 : 502, { error: e.kind === "setup" ? "Email isn't set up on this site yet." : e.message });
+        throw e;
+      }
     }
 
     if (head === "import-asana" && method === "POST") {
@@ -138,5 +254,42 @@ async function mirrorToAsana(db: Db, deal: { id: string; asana_gid: string | nul
     console.error("asana mirror failed", deal.id, e);
     await logEvent(db, deal.id, "Deal Desk", "Couldn't update the Asana card. Move it by hand.").catch(() => {});
     return "failed";
+  }
+}
+
+// ---- Email helpers -------------------------------------------------------------
+
+type ThreadOut = { id: string; mailbox: string; subject: string | null; from_name: string | null; from_email: string | null; snippet: string | null; last_at: string | null; last_from_me: boolean; messages: number; guess: string | null; guess_company: string | null; guess_why: string | null };
+const publicThread = (t: Awaited<ReturnType<typeof listInbox>>[number]): ThreadOut => ({
+  id: t.thread_id, mailbox: t.mailbox, subject: t.subject, from_name: t.from_name, from_email: t.from_email, snippet: t.snippet,
+  last_at: t.last_at, last_from_me: Boolean(t.last_from_me), messages: t.messages, guess: t.guess, guess_company: t.guess_company, guess_why: t.guess_why,
+});
+
+/** A deal's email threads from every connected mailbox. If the tables aren't there yet, the deal still opens. */
+async function dealThreads(db: Db, dealId: string, _me: string): Promise<ThreadOut[]> {
+  try {
+    return (await listDealThreads(db, dealId)).map(publicThread);
+  } catch {
+    return [];
+  }
+}
+
+/** What the desk shows about email for this person. Never throws: a missing table just means "not ready". */
+async function mailStatus(db: Db | undefined, me: string, configured: boolean) {
+  if (!db || !configured) return { ready: false, connected: false, inbox: 0, team: [] as { email: string; connected: boolean }[] };
+  try {
+    const boxes = await listMailboxes(db);
+    const mine = boxes.find((b) => b.email === me);
+    return {
+      ready: true,
+      connected: Boolean(mine) && mine!.error !== "reconnect",
+      reconnect: mine?.error === "reconnect",
+      synced_at: mine?.synced_at ?? null,
+      inbox: mine ? await inboxCount(db, me) : 0,
+      team: boxes.map((b) => ({ email: b.email, connected: b.error !== "reconnect" })),
+    };
+  } catch (e) {
+    console.error("mail status failed (are the email tables there? run pnpm deals:migrate)", e);
+    return { ready: false, connected: false, inbox: 0, team: [] };
   }
 }

@@ -153,6 +153,29 @@ The database already exists in the Souq Cloudflare account with its tables. What
 
 To add or remove someone, set `ADMIN_EMAILS` again and redeploy. Removal takes effect on their next click.
 
+### Email
+
+Each person can connect their own Gmail from the desk's **Inbox** tab. The desk then:
+
+- links emails from a deal's contact to that deal, and shows them on the deal for the team (who it's with, subject, a one-line preview);
+- queues other outside emails in that person's Inbox tab, private to them, to add as a deal, link, or dismiss;
+- flips "whose move" when a linked thread gets new mail (they wrote: ours; we wrote: theirs), on the desk and on the Asana card;
+- saves a drafted reply to that person's Gmail drafts. It has no permission to send.
+
+Message bodies are never stored. For emails that don't match a deal, the sender, subject and preview line go to Claude to judge whether it looks like a deal. Each person's Google token is stored encrypted with a key derived from `INTAKE_SECRET`, so changing that secret disconnects everyone's Gmail (they just connect again).
+
+Code: `functions/_lib/mail.ts`, tables in `migrations/0002_mail.sql` (already applied to `souq-deals`).
+
+Already done in Google Cloud (project `crafty-shield-512200-c5`): the app is **Internal** (only accounts in Souq's Google Workspace), the Gmail API is on, and the client's redirect URIs are set. The one thing left:
+
+1. Google Cloud console > Google Auth Platform > Clients > "Souq Deal Desk (web)" > **Add secret**, and copy the new client secret.
+2. `npx wrangler pages secret put GOOGLE_CLIENT_SECRET --project-name souqweb` and paste it.
+3. Push/deploy. Each person then opens the desk > Inbox > **Connect Gmail**.
+
+If Google blocks the consent screen with "access blocked" for Gmail, the Workspace admin needs to allow it once: admin.google.com > Security > API controls > App access control > mark "Souq Deal Desk" as trusted.
+
+Mailboxes are checked when their owner opens the desk and from "Check email now". There's no background schedule yet.
+
 ### How it stays in step with Asana (until Asana is retired)
 
 - A website application creates the Asana card as before, and the deal on the desk.

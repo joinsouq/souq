@@ -31,7 +31,9 @@ type Deal = {
   drive_url: string | null; created_at: string; updated_at: string;
 };
 type DealEvent = { id: number; at: string; who: string; kind: "note" | "change" | "created"; text: string };
-type Me = { email: string; team: string[] };
+type MailStatus = { ready: boolean; connected: boolean; reconnect?: boolean; synced_at?: string | null; inbox: number; team: { email: string; connected: boolean }[] };
+type Me = { email: string; team: string[]; mail?: MailStatus };
+const NO_MAIL: MailStatus = { ready: false, connected: false, inbox: 0, team: [] };
 type Patch = Partial<Record<keyof Deal, string | number | null>>;
 type FieldErrors = Record<string, string>;
 
@@ -448,6 +450,123 @@ function Today({ deals, me, mine, onOpen, onFlip, onDraft, onAdd, onSee }: {
   );
 }
 
+// ---- Email: the Inbox tab -------------------------------------------------------------
+
+type MailThread = {
+  id: string; mailbox: string; subject: string | null; from_name: string | null; from_email: string | null; snippet: string | null;
+  last_at: string | null; last_from_me: boolean; messages: number; guess: "deal" | "not" | null; guess_company: string | null; guess_why: string | null;
+};
+type Seed = { thread: MailThread; company: string };
+
+const ago = (iso: string | null) => {
+  if (!iso) return "";
+  const mins = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 60000));
+  return mins < 1 ? "just now" : mins < 60 ? `${mins} min ago` : mins < 1440 ? `${Math.round(mins / 60)} hr ago` : `${span(Math.round(mins / 1440))} ago`;
+};
+const gmailLink = (t: MailThread) => `https://mail.google.com/mail/?authuser=${encodeURIComponent(t.mailbox)}#all/${t.id}`;
+/** "riaz@hearthyfoods.com" -> "Hearthyfoods"; a guess to start the company name from. */
+const companyFrom = (t: MailThread) => {
+  if (t.guess_company) return t.guess_company;
+  const domain = (t.from_email || "").split("@")[1] || "";
+  if (!domain || /^(gmail|googlemail|yahoo|hotmail|outlook|live|icloud|me|aol|proton|protonmail|msn)\./i.test(domain)) return t.from_name || "";
+  const name = domain.split(".")[0];
+  return name.charAt(0).toUpperCase() + name.slice(1);
+};
+
+function ConnectMail({ mail }: { mail: MailStatus }) {
+  return (
+    <section className="dd-connect">
+      <h1>{mail.reconnect ? "Gmail needs connecting again" : "Bring your deal emails in"}</h1>
+      <p className="dd-muted">{mail.reconnect ? "Google asked for the connection to be renewed. Your linked emails are still here." : "Connect your Gmail and the desk keeps up with your inbox for you."}</p>
+      <ul>
+        <li><strong>Finds deals in your inbox.</strong> Emails from a deal's contact attach to that deal on their own. New ones wait in this tab for you to add or dismiss.</li>
+        <li><strong>Keeps "whose move" honest.</strong> When they reply, the deal flips to "We owe a reply". When you answer, it flips back.</li>
+        <li><strong>Saves drafts, never sends.</strong> A drafted reply lands in your Gmail drafts, on the right thread, for you to send.</li>
+        <li><strong>This tab is private to you.</strong> The team only sees an email once it's linked to a deal, and then only who it's with, the subject and a one-line preview.</li>
+        <li><strong>What leaves the desk.</strong> For emails that don't match a deal, the sender, subject and preview line go to Claude to judge whether it looks like a deal. Message bodies are never stored or sent.</li>
+      </ul>
+      {mail.ready
+        ? <a className="dd-btn dd-btn-primary" href="/api/admin/gmail/start">{mail.reconnect ? "Reconnect Gmail" : "Connect Gmail"}</a>
+        : <p className="dd-alert">Email isn't switched on for this site yet. The last setup step is in DEPLOY.md under "Email".</p>}
+      {mail.team.length > 0 && <p className="dd-muted dd-small">Connected so far: {mail.team.filter((t) => t.connected).map((t) => firstName(t.email)).join(", ") || "nobody"}.</p>}
+    </section>
+  );
+}
+
+function Inbox({ mail, deals, checking, onCheck, onAdd, onChanged, onFail }: {
+  mail: MailStatus; deals: Deal[]; checking: boolean; onCheck: () => void; onAdd: (seed: Seed) => void; onChanged: (opened?: string) => void; onFail: (e: unknown) => void;
+}) {
+  const [threads, setThreads] = useState<MailThread[] | null>(null);
+  const [linking, setLinking] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    try { setThreads((await api<{ threads: MailThread[] }>("inbox")).threads); } catch (e) { onFail(e); }
+  }, [onFail]);
+  // Reload whenever a check finishes or the count changes.
+  useEffect(() => { if (mail.connected) load(); }, [mail.connected, mail.synced_at, mail.inbox, load]);
+
+  if (!mail.connected) return <ConnectMail mail={mail} />;
+
+  const drop = (id: string) => setThreads((all) => (all || []).filter((t) => t.id !== id));
+  async function ignore(t: MailThread) {
+    drop(t.id);
+    try { await api(`threads/${t.id}/ignore`, "POST", {}); onChanged(); } catch (e) { onFail(e); load(); }
+  }
+  async function link(t: MailThread, dealId: string) {
+    setLinking(null);
+    try { await api(`threads/${t.id}/deal`, "POST", { deal_id: dealId }); await load(); onChanged(dealId); } catch (e) { onFail(e); }
+  }
+
+  const likely = (threads || []).filter((t) => t.guess !== "not");
+  const unlikely = (threads || []).filter((t) => t.guess === "not");
+  const openDeals = deals.filter(isOpen).sort((a, b) => a.company.localeCompare(b.company));
+
+  const row = (t: MailThread) => (
+    <li key={t.id} className="dd-mail">
+      <div className="dd-mail-top">
+        <strong>{t.from_name || t.from_email}</strong>
+        {t.from_name && <span className="dd-muted">{t.from_email}</span>}
+        {t.guess === "deal" && <em className="dd-new">Looks like a deal</em>}
+        <span className="dd-mail-when dd-muted">{ago(t.last_at)}{t.messages > 1 ? ` · ${t.messages} messages` : ""}</span>
+      </div>
+      <p className="dd-mail-subject">{t.subject || "(no subject)"}</p>
+      {t.snippet && <p className="dd-mail-snippet dd-muted">{t.last_from_me ? "You: " : ""}{t.snippet}</p>}
+      <div className="dd-actions">
+        <button type="button" className="dd-btn dd-btn-primary" onClick={() => onAdd({ thread: t, company: companyFrom(t) })}>Add as a deal</button>
+        {linking === t.id ? (
+          <select className="dd-input dd-sort" autoFocus aria-label="Link to which deal" defaultValue="" onChange={(e) => e.target.value && link(t, e.target.value)} onBlur={() => setLinking(null)}>
+            <option value="" disabled>Choose the deal…</option>
+            {openDeals.map((d) => <option key={d.id} value={d.id}>{d.company}</option>)}
+          </select>
+        ) : <button type="button" className="dd-btn" onClick={() => setLinking(t.id)} disabled={!openDeals.length}>Link to a deal</button>}
+        <button type="button" className="dd-link" onClick={() => ignore(t)}>Not a deal</button>
+        <a className="dd-link" href={gmailLink(t)} target="_blank" rel="noreferrer">Open in Gmail</a>
+      </div>
+    </li>
+  );
+
+  return (
+    <>
+      <section className="dd-hero">
+        <div>
+          <h1>Your inbox</h1>
+          <p className="dd-muted">Emails from people who aren't on a deal yet. Only you see this list. {mail.synced_at ? `Checked ${ago(mail.synced_at)}.` : "Not checked yet."}</p>
+        </div>
+        <button type="button" className="dd-btn" onClick={onCheck} disabled={checking}>{checking ? "Checking your email…" : "Check email now"}</button>
+      </section>
+      {threads === null && <p className="dd-muted dd-empty">Loading…</p>}
+      {threads && threads.length === 0 && <div className="dd-empty"><p>Nothing waiting.</p><p className="dd-muted">Every recent email is either on a deal or dismissed.</p></div>}
+      {likely.length > 0 && <ul className="dd-mails">{likely.map(row)}</ul>}
+      {unlikely.length > 0 && (
+        <details className="dd-ontrack">
+          <summary>Probably not deals <span className="dd-group-n">{unlikely.length}</span></summary>
+          <ul className="dd-mails">{unlikely.map(row)}</ul>
+        </details>
+      )}
+    </>
+  );
+}
+
 // ---- The board: one column per stage, like the Asana pipeline -----------------------
 
 const boardOrder = (a: Deal, b: Deal) =>
@@ -529,7 +648,7 @@ function Board({ deals, onOpen, onMove, onFlip }: { deals: Deal[]; onOpen: (id: 
 
 // ---- The desk --------------------------------------------------------------------
 
-type View = "board" | "today" | "all";
+type View = "board" | "today" | "all" | "inbox";
 type Undo = { id: string; patch: Patch };
 
 function Desk({ me, onSignedOut, theme, onTheme }: { me: Me; onSignedOut: () => void; theme: Theme; onTheme: () => void }) {
@@ -662,6 +781,63 @@ function Desk({ me, onSignedOut, theme, onTheme }: { me: Me; onSignedOut: () => 
   }, [syncAsana]);
   const pull = () => syncAsana(false);
 
+  // Email. Each person's mailbox is checked when they open the desk and on demand.
+  const [mail, setMail] = useState<MailStatus>(me.mail || NO_MAIL);
+  const [checking, setChecking] = useState(false);
+  const [seed, setSeed] = useState<Seed | null>(null);
+  const [mailProblem, setMailProblem] = useState("");
+  const checkMail = useCallback(async (quiet: boolean) => {
+    if (!quiet) setChecking(true);
+    try {
+      let queued = 0, linked = 0, moved = 0;
+      // A long backlog comes in batches; a few rounds catches most of it.
+      for (let round = 0; round < 4; round++) {
+        const r = await api<{ queued: number; linked: number; moved: number; more: boolean; mail: MailStatus }>("gmail/sync", "POST", {});
+        queued += r.queued; linked += r.linked; moved += r.moved;
+        setMail(r.mail);
+        if (!r.more) break;
+      }
+      if (linked || moved) await load();
+      const said = [queued && `${queued} new in your inbox`, linked && `${linked} linked to deals`, moved && `${moved} ${moved === 1 ? "deal" : "deals"} updated`].filter(Boolean).join(", ");
+      if (said || !quiet) { setUndo(null); setNotice(said ? `Email checked: ${said}.` : "Email checked. Nothing new."); }
+    } catch (e) {
+      const err = e as ApiError;
+      if (err.data?.connect) setMail((m) => ({ ...m, connected: false, reconnect: true }));
+      if (!quiet || err.data?.connect) fail(e);
+    }
+    if (!quiet) setChecking(false);
+  }, [load, fail]);
+  const refreshMail = useCallback(async () => {
+    try { setMail((await api<Me>("me")).mail || NO_MAIL); } catch { /* the badge can wait */ }
+  }, []);
+  async function disconnectMail() {
+    if (!window.confirm("Disconnect your Gmail? Your emails come off the desk, including the ones linked to deals. The deals themselves stay.")) return;
+    try { setMail((await api<{ mail: MailStatus }>("gmail/disconnect", "POST", {})).mail); setUndo(null); setNotice("Gmail disconnected."); } catch (e) { fail(e); }
+  }
+  // Back from Google's consent screen: say how it went, then check the mailbox straight away.
+  const mailChecked = useRef(false);
+  useEffect(() => {
+    if (mailChecked.current) return;
+    mailChecked.current = true;
+    const u = new URL(window.location.href);
+    const result = u.searchParams.get("mail");
+    if (result) {
+      u.searchParams.delete("mail");
+      window.history.replaceState(null, "", u);
+      setView("inbox");
+      const said: Record<string, string> = {
+        connected: "Gmail connected. Checking your inbox now…",
+        cancelled: "Gmail wasn't connected: the Google screen was closed before finishing.",
+        "wrong-account": `That was a different Google account. Connect the one you're signed in with here (${me.email}).`,
+        setup: "Email isn't switched on for this site yet.",
+        failed: "Gmail didn't connect. Try again, and if it keeps failing the reason is in the site's logs.",
+      };
+      result === "connected" ? setNotice(said.connected) : setMailProblem(said[result] || said.failed);
+      if (result === "connected") { refreshMail().then(() => checkMail(false)); return; }
+    }
+    if (me.mail?.connected) checkMail(true);
+  }, [me, checkMail, refreshMail]);
+
   async function signOut() {
     await api("logout", "POST", {}).catch(() => {});
     onSignedOut();
@@ -695,6 +871,7 @@ function Desk({ me, onSignedOut, theme, onTheme }: { me: Me; onSignedOut: () => 
             <button type="button" aria-pressed={view === "board"} onClick={() => setView("board")}>Board</button>
             <button type="button" aria-pressed={view === "today"} onClick={() => setView("today")}>Today</button>
             <button type="button" aria-pressed={view === "all"} onClick={() => setView("all")}>List</button>
+            <button type="button" aria-pressed={view === "inbox"} onClick={() => setView("inbox")}>Inbox{mail.connected && mail.inbox > 0 && <span className="dd-badge">{mail.inbox}</span>}</button>
           </nav>
         </div>
         <div className="dd-user">
@@ -712,6 +889,11 @@ function Desk({ me, onSignedOut, theme, onTheme }: { me: Me; onSignedOut: () => 
               <button type="button" disabled={pulling} onClick={() => { closeMenu(); pull(); }}>
                 {pulling ? "Checking Asana…" : "Sync with Asana"}<small>Match the Asana board: columns, waiting on, owners</small>
               </button>
+              {mail.connected && (
+                <button type="button" onClick={() => { closeMenu(); disconnectMail(); }}>
+                  Disconnect Gmail<small>Takes your emails off the desk</small>
+                </button>
+              )}
               <button type="button" onClick={() => { closeMenu(); onTheme(); }}>
                 {theme === "dark" ? "Switch to light" : "Switch to dark"}<small>Remembered on this device</small>
               </button>
@@ -730,6 +912,7 @@ function Desk({ me, onSignedOut, theme, onTheme }: { me: Me; onSignedOut: () => 
           </p>
         )}
         {error && <p className="dd-alert" role="alert">{error} <button type="button" className="dd-link" onClick={load}>Reload</button></p>}
+        {mailProblem && <p className="dd-alert" role="alert">{mailProblem} <button type="button" className="dd-link" onClick={() => setMailProblem("")}>Dismiss</button></p>}
         {deals === null && !error && <p className="dd-muted dd-empty">Loading deals…</p>}
 
         {deals && view === "board" && (
@@ -744,6 +927,14 @@ function Desk({ me, onSignedOut, theme, onTheme }: { me: Me; onSignedOut: () => 
             <Board deals={boardDeals} onOpen={(id) => openDeal(id)} onMove={move} onFlip={flip} />
             <p className="dd-hint dd-muted">Drag a card to another column to move it. The coral edge means we owe a reply. Click a card for everything about the deal.</p>
           </>
+        )}
+
+        {deals && view === "inbox" && (
+          <Inbox
+            mail={mail} deals={deals} checking={checking} onCheck={() => checkMail(false)} onFail={fail}
+            onAdd={(sd) => { setSeed(sd); setAdding(true); }}
+            onChanged={(opened) => { refreshMail(); if (opened) openDeal(opened); }}
+          />
         )}
 
         {deals && view === "today" && (
@@ -827,16 +1018,16 @@ function Desk({ me, onSignedOut, theme, onTheme }: { me: Me; onSignedOut: () => 
 
       {openId && (
         <DealPanel
-          key={openId} id={openId} me={me} ids={view === "all" ? shownIds : view === "board" ? boardIds : []} autoDraft={draftFor === openId}
+          key={openId} id={openId} me={me} ids={view === "all" ? shownIds : view === "board" ? boardIds : []} autoDraft={draftFor === openId} mailOn={mail.connected}
           onGo={(id) => openDeal(id)} onClose={() => { setOpenId(null); setDraftFor(null); }} onAuth={onSignedOut}
           onSaved={(d, msg) => { put(d); if (msg) { setUndo(null); setNotice(msg); } }}
         />
       )}
       {adding && (
         <AddDeal
-          me={me} deals={deals || []} onClose={() => setAdding(false)} onAuth={onSignedOut}
-          onOpen={(id) => { setAdding(false); openDeal(id); }}
-          onAdded={(d) => { setDeals((all) => [d, ...(all || [])]); setAdding(false); openDeal(d.id); }}
+          me={me} deals={deals || []} seed={seed} onClose={() => { setAdding(false); setSeed(null); }} onAuth={onSignedOut}
+          onOpen={(id) => { setAdding(false); setSeed(null); openDeal(id); }}
+          onAdded={(d) => { setDeals((all) => [d, ...(all || [])]); setAdding(false); if (seed) { setSeed(null); refreshMail(); } openDeal(d.id); }}
         />
       )}
     </div>
@@ -915,8 +1106,8 @@ function AutoText({ label, name, value, onSave, wide, type = "text", rows, place
 
 // ---- One deal ----------------------------------------------------------------------
 
-function DealPanel({ id, me, ids, autoDraft, onGo, onClose, onSaved, onAuth }: {
-  id: string; me: Me; ids: string[]; autoDraft?: boolean; onGo: (id: string) => void; onClose: () => void; onSaved: (d: Deal, notice?: string) => void; onAuth: () => void;
+function DealPanel({ id, me, ids, autoDraft, mailOn, onGo, onClose, onSaved, onAuth }: {
+  id: string; me: Me; ids: string[]; autoDraft?: boolean; mailOn?: boolean; onGo: (id: string) => void; onClose: () => void; onSaved: (d: Deal, notice?: string) => void; onAuth: () => void;
 }) {
   const [deal, setDeal] = useState<Deal | null>(null);
   const [events, setEvents] = useState<DealEvent[]>([]);
@@ -929,6 +1120,8 @@ function DealPanel({ id, me, ids, autoDraft, onGo, onClose, onSaved, onAuth }: {
   const [draft, setDraft] = useState<{ subject: string; body: string; to: string | null } | null>(null);
   const [drafting, setDrafting] = useState(false);
   const [copied, setCopied] = useState("");
+  const [threads, setThreads] = useState<MailThread[]>([]);
+  const [gmailSaved, setGmailSaved] = useState("");
 
   const fail = useCallback((e: unknown): FieldErrors => {
     const err = e as ApiError;
@@ -942,8 +1135,8 @@ function DealPanel({ id, me, ids, autoDraft, onGo, onClose, onSaved, onAuth }: {
 
   useEffect(() => {
     let live = true;
-    api<{ deal: Deal; events: DealEvent[] }>(`deals/${id}`)
-      .then((r) => { if (live) { setDeal(r.deal); setEvents(r.events); } })
+    api<{ deal: Deal; events: DealEvent[]; threads?: MailThread[] }>(`deals/${id}`)
+      .then((r) => { if (live) { setDeal(r.deal); setEvents(r.events); setThreads(r.threads || []); } })
       .catch((e) => live && fail(e));
     return () => { live = false; };
   }, [id, fail]);
@@ -1022,6 +1215,15 @@ function DealPanel({ id, me, ids, autoDraft, onGo, onClose, onSaved, onAuth }: {
     draftBox.current?.scrollIntoView({ block: "center" });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [autoDraft, deal]);
+  async function saveToGmail() {
+    if (!draft) return;
+    setGmailSaved("saving");
+    try {
+      const r = await api<{ replied: boolean }>("gmail/draft", "POST", { deal_id: id, subject: draft.subject, body: draft.body });
+      setGmailSaved(r.replied ? "Saved in your Gmail drafts, as a reply on the thread." : "Saved in your Gmail drafts as a new email.");
+      setEvents((await api<{ events: DealEvent[] }>(`deals/${id}`)).events);
+    } catch (e) { setGmailSaved(""); fail(e); }
+  }
   const flash = (what: string) => { setCopied(what); setTimeout(() => setCopied(""), 2500); };
 
   const tools = (
@@ -1128,13 +1330,14 @@ function DealPanel({ id, me, ids, autoDraft, onGo, onClose, onSaved, onAuth }: {
               <h3>Follow-up email</h3>
               <button type="button" className="dd-btn" onClick={writeDraft} disabled={drafting}>{drafting ? "Writing…" : draft ? "Write another" : "Draft a follow-up"}</button>
             </div>
-            {!draft && !drafting && <p className="dd-muted dd-small">Claude writes a reply from this deal's details and notes. Nothing is sent: you copy it or open it in your email.</p>}
+            {!draft && !drafting && <p className="dd-muted dd-small">Claude writes a reply from this deal's details and notes. Nothing is sent: you copy it{mailOn ? ", save it to your Gmail drafts," : ""} or open it in your email.</p>}
             {draft && (
               <>
                 <input className="dd-input" aria-label="Subject" value={draft.subject} onChange={(e) => setDraft({ ...draft, subject: e.target.value })} placeholder="Subject" />
                 <textarea className="dd-input" aria-label="Email" rows={9} value={draft.body} onChange={(e) => setDraft({ ...draft, body: e.target.value })} />
                 <div className="dd-actions">
                   <button type="button" className="dd-btn dd-btn-primary" onClick={async () => (await copyText(`${draft.subject ? `Subject: ${draft.subject}\n\n` : ""}${draft.body}`)) && flash("draft")}>{copied === "draft" ? "Copied" : "Copy"}</button>
+                  {mailOn && <button type="button" className="dd-btn" onClick={saveToGmail} disabled={gmailSaved === "saving"}>{gmailSaved === "saving" ? "Saving…" : "Save to Gmail drafts"}</button>}
                   <a className="dd-btn" href={`mailto:${draft.to || ""}?subject=${encodeURIComponent(draft.subject)}&body=${encodeURIComponent(draft.body)}`}>Open in email</a>
                   <button type="button" className="dd-link" onClick={async () => { if (await postNote(`Follow-up drafted:\n${draft.subject ? `${draft.subject}\n\n` : ""}${draft.body}`)) setDraft(null); }}>Save to notes</button>
                   <button type="button" className="dd-link" onClick={() => setDraft(null)}>Discard</button>
@@ -1142,6 +1345,29 @@ function DealPanel({ id, me, ids, autoDraft, onGo, onClose, onSaved, onAuth }: {
               </>
             )}
           </section>
+
+          {gmailSaved && gmailSaved !== "saving" && <p className="dd-notice" role="status">{gmailSaved}</p>}
+
+          {threads.length > 0 && (
+            <section className="dd-history">
+              <h3>Emails</h3>
+              <ul className="dd-mails dd-mails-tight">
+                {threads.map((t) => (
+                  <li key={`${t.mailbox}:${t.id}`} className="dd-mail">
+                    <div className="dd-mail-top">
+                      <strong>{t.subject || "(no subject)"}</strong>
+                      <span className="dd-mail-when dd-muted">{ago(t.last_at)}</span>
+                    </div>
+                    {t.snippet && <p className="dd-mail-snippet dd-muted">{t.snippet}</p>}
+                    <p className="dd-small dd-muted">
+                      {t.last_from_me ? `${firstName(t.mailbox)} wrote last` : `${t.from_name || t.from_email} wrote last`} · {t.messages} {t.messages === 1 ? "message" : "messages"} · in {t.mailbox === me.email ? "your" : `${firstName(t.mailbox)}'s`} inbox
+                      {t.mailbox === me.email && <> · <a className="dd-link" href={gmailLink(t)} target="_blank" rel="noreferrer">Open in Gmail</a></>}
+                    </p>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
 
           <section className="dd-history">
             <h3>Notes and history</h3>
@@ -1189,10 +1415,13 @@ function DealPanel({ id, me, ids, autoDraft, onGo, onClose, onSaved, onAuth }: {
 
 const norm = (s: string) => s.toLowerCase().replace(/\b(llc|inc|co|corp|ltd|the)\b|[^a-z0-9]/g, "");
 
-function AddDeal({ me, deals, onClose, onAdded, onOpen, onAuth }: {
-  me: Me; deals: Deal[]; onClose: () => void; onAdded: (d: Deal) => void; onOpen: (id: string) => void; onAuth: () => void;
+function AddDeal({ me, deals, seed, onClose, onAdded, onOpen, onAuth }: {
+  me: Me; deals: Deal[]; seed?: Seed | null; onClose: () => void; onAdded: (d: Deal) => void; onOpen: (id: string) => void; onAuth: () => void;
 }) {
-  const [f, setF] = useState({ company: "", amount: "", ask: "", next_step: "", owner: me.email, due: "", ball: "souq", kind: "capital", contact_name: "", contact_email: "" });
+  const [f, setF] = useState({
+    company: seed?.company || "", amount: "", ask: "", next_step: "", owner: me.email, due: "", ball: seed?.thread.last_from_me ? "them" : "souq", kind: "capital",
+    contact_name: seed?.thread.from_name || "", contact_email: seed?.thread.from_email || "",
+  });
   const [errors, setErrors] = useState<FieldErrors>({});
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
@@ -1210,7 +1439,8 @@ function AddDeal({ me, deals, onClose, onAdded, onOpen, onAuth }: {
     setError("");
     setErrors({});
     try {
-      onAdded((await api<{ deal: Deal }>("deals", "POST", f)).deal);
+      // From an email: the thread (and the sender's other emails) attach to the new deal.
+      onAdded(seed ? (await api<{ deal: Deal }>(`threads/${seed.thread.id}/deal`, "POST", { deal: f })).deal : (await api<{ deal: Deal }>("deals", "POST", f)).deal);
     } catch (err) {
       const a = err as ApiError;
       if (a.status === 401) return onAuth();
@@ -1222,7 +1452,7 @@ function AddDeal({ me, deals, onClose, onAdded, onOpen, onAuth }: {
 
   return (
     <Panel title="Add a deal" onClose={onClose}>
-      <p className="dd-muted">Only the company name is needed. Fill in the rest now or later.</p>
+      <p className="dd-muted">{seed ? `From the email "${seed.thread.subject || "(no subject)"}". Check the company name, then add it.` : "Only the company name is needed. Fill in the rest now or later."}</p>
       {error && <p className="dd-alert" role="alert">{error}</p>}
       <form onSubmit={submit}>
         <div className="dd-grid">
