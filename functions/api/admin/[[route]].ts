@@ -18,6 +18,10 @@
 //   POST  threads/:id/deal   add a thread as a new deal, or link it to an existing one
 //   POST  threads/:id/ignore not a deal
 //   POST  threads/:id/mute   never show me this sender again
+//   POST  threads/:id/done   the outstanding item on a linked email is handled (body: { mailbox })
+//   GET   brief              what needs someone today, from what Claude read in the emails
+//   POST  chat/sources       what Claude can see for one client: Drive files, Asana card, emails (body: { deal_id })
+//   POST  chat               ask Claude about one client, or across all (body: { deal_id | null, messages, keep })
 //   POST  import-asana       bring the desk in line with Asana's Customer Pipeline: add
 //                            missing cards, and follow each card's column, waiting-on,
 //                            assignee and due date
@@ -28,11 +32,13 @@
 import { bindEnv } from "../../_lib/env.js";
 import { adminList, isAdmin, verifyGoogleToken, newSession, readSession, cookieFrom, sessionCookie } from "../../_lib/adminAuth.js";
 import { listDeals, getDeal, createDeal, updateDeal, addNote, logEvent, syncCard, cleanInput, draftPrompt, parseDraft, DealError, type Db } from "../../_lib/deals.js";
-import { moveTo, setWaitingOn, sectionForStage, listPipelineCards, askClaude } from "../../_lib/services.js";
+import { moveTo, setWaitingOn, sectionForStage, listPipelineCards, askClaude, askClaudeChat, getTask, taskComments, listTree, fileMeta, searchFolders } from "../../_lib/services.js";
+import { filesToBlocks, type Block } from "../../_lib/underwrite.js";
+import { ChatError, cleanMessages, driveRef, readable, folderGuess, pickPrompt, parsePick, filesToOpen, clientPack, allClientsPack, chatSystem, type DocFile } from "../../_lib/chat.js";
 import {
   MailError, type MailConfig, authUrl, signState, readState, exchangeCode, accessToken, profileEmail, revoke, unseal,
   getMailbox, listMailboxes, saveMailbox, deleteMailbox, listInbox, listDealThreads, inboxCount, linkThread, ignoreThread, saveGuess,
-  syncMailbox, guessPrompt, parseGuesses, saveDraft, ownsThread, unjudged, muteSender, inboxPlace,
+  syncMailbox, guessPrompt, parseGuesses, saveDraft, ownsThread, unjudged, muteSender, inboxPlace, dealThreadsToRead, saveReading, clearOwe, fetchTexts, readPrompt, parseReadings, buildBrief, listRecentDealThreads,
 } from "../../_lib/mail.js";
 
 type Env = { DB?: Db; GOOGLE_CLIENT_ID?: string; GOOGLE_CLIENT_SECRET?: string; ADMIN_EMAILS?: string; INTAKE_SECRET?: string; ASANA_TOKEN?: string; [k: string]: unknown };
@@ -132,7 +138,10 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
     if (head === "deals" && id && tail === "draft" && method === "POST") {
       const { deal, events } = await getDeal(db, id);
       const today = /^\d{4}-\d{2}-\d{2}$/.test(String(body.today)) ? String(body.today) : new Date().toISOString().slice(0, 10);
-      const { system, user } = draftPrompt(deal, events, me, today);
+      // What Claude read in the deal's emails, so the draft answers what was actually asked.
+      const emails = (await listDealThreads(db, id).catch(() => [])).filter((t) => t.gist || t.owe).map((t) =>
+        `${(t.last_at || "").slice(0, 10)} "${t.subject || ""}": ${t.gist || ""}${t.owe ? ` Still outstanding (${t.owe_side === "us" ? "ours to do" : "theirs to do"}): ${t.owe}` : ""}`);
+      const { system, user } = draftPrompt(deal, events, me, today, emails);
       let text: string | null;
       try {
         text = await askClaude(system, user);
@@ -148,6 +157,101 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
     if (head === "gmail" && id === "start" && method === "GET") {
       if (!mail) return backToDesk("setup");
       return new Response(null, { status: 302, headers: { location: authUrl(mail, mailReturn, await signState(secret, me), me), "cache-control": "no-store" } });
+    }
+    // ---- Ask: a chat with Claude, one client at a time ----
+    if (head === "chat" && method === "POST") {
+      const dealId = body.deal_id ? String(body.deal_id) : null;
+      const today = new Date().toLocaleDateString("en-CA", { timeZone: "America/New_York" });
+
+      // The client's files come from their own Drive link and nowhere else. This list is the only thing Claude can open.
+      const filesFor = async (driveUrl: string | null): Promise<{ files: DocFile[]; problem: string | null }> => {
+        const ref = driveRef(driveUrl);
+        if (!ref) return { files: [], problem: driveUrl ? "The Drive link on this deal isn't a folder or a document." : null };
+        try {
+          if (ref.kind === "folder") return { files: await listTree(ref.id), problem: null };
+          const one = await fileMeta(ref.id);
+          return one ? { files: [{ ...one, path: one.name }], problem: null } : { files: [], problem: "The desk can't open the document linked on this deal. Share it with the Souq Clients drive, or link the client's folder instead." };
+        } catch (e) {
+          console.error("chat: drive listing failed", dealId, e);
+          return { files: [], problem: "The desk couldn't open this client's Drive folder. It may sit outside the Souq Clients drive." };
+        }
+      };
+
+      if (id === "sources") {
+        const { deal, events } = await getDeal(db, String(dealId || ""));
+        const { files, problem } = await filesFor(deal.drive_url);
+        // No folder linked yet: offer the ones in the shared drive that carry the company's name.
+        const candidates = !driveRef(deal.drive_url) ? await searchFolders(folderGuess(deal.company)).catch(() => []) : [];
+        return json(200, {
+          drive: { url: deal.drive_url, kind: driveRef(deal.drive_url)?.kind || null, problem, files: files.map((f) => ({ id: f.id, path: f.path, readable: readable(f) })), candidates },
+          asana: deal.asana_url, emails: (await listDealThreads(db, deal.id).catch(() => [])).length, notes: events.filter((e) => e.kind === "note").length,
+        });
+      }
+
+      let messages;
+      try { messages = cleanMessages(body.messages); } catch (e) { if (e instanceof ChatError) return json(400, { error: e.message }); throw e; }
+      const question = messages[messages.length - 1].content;
+      const lead: Block[] = [];
+      let system: string;
+      let opened: DocFile[] = [];
+      let skipped: string[] = [];
+
+      if (!dealId) {
+        const threads = await listRecentDealThreads(db).catch(() => []);
+        lead.push({ type: "text", text: allClientsPack(await listDeals(db), threads, today) });
+        system = chatSystem(me, null, [], []);
+      } else {
+        const { deal, events } = await getDeal(db, dealId);
+        const [{ files }, emails, asana] = await Promise.all([
+          filesFor(deal.drive_url),
+          listDealThreads(db, deal.id).catch(() => []),
+          deal.asana_gid && env.ASANA_TOKEN
+            ? Promise.all([getTask(deal.asana_gid), taskComments(deal.asana_gid)]).then(([t, comments]) => ({ notes: String(t?.notes || ""), comments })).catch((e) => { console.error("chat: asana failed", e); return null; })
+            : Promise.resolve(null),
+        ]);
+        // Which files to open: all of them when there are only a few, otherwise the ones Claude says this question needs.
+        const canOpen = files.filter(readable);
+        let picked = canOpen;
+        if (canOpen.length > 4) {
+          const p = pickPrompt(deal.company, question, canOpen, Array.isArray(body.keep) ? body.keep.map(String) : []);
+          picked = parsePick((await askClaude(p.system, p.user).catch(() => null)) || "", canOpen);
+        }
+        opened = filesToOpen(files, picked, body.keep);
+        const read = await filesToBlocks(opened, "", { binary: 14 * 1024 * 1024, text: 300_000 });
+        skipped = read.skipped;
+        opened = opened.filter((f) => !skipped.some((s) => s.startsWith(f.name)));
+        lead.push({ type: "text", text: clientPack(deal, events, emails, asana, files, today) }, ...read.blocks);
+        system = chatSystem(me, deal.company, opened.map((f) => f.path), skipped);
+      }
+
+      // The material rides along with the first question, so follow-ups in the same conversation keep it in view.
+      const turns = messages.map((m, n) => ({ role: m.role, content: n === 0 ? [...lead, { type: "text", text: m.content }] : m.content }));
+      let reply: string | null;
+      try {
+        reply = await askClaudeChat(system, turns);
+      } catch (e) {
+        console.error("chat failed", dealId, e);
+        const big = /413|too large|too long|exceed/i.test(String(e));
+        return json(502, { error: big ? "Those files are too big to read in one go. Ask about one document at a time." : "Claude couldn't answer just now. Try again in a minute." });
+      }
+      if (!reply) return json(503, { error: "Claude isn't connected on this site, so Ask is off." });
+      return json(200, { reply, opened: opened.map((f) => ({ id: f.id, path: f.path })), skipped });
+    }
+
+    // The brief and ticking an item off work for the whole team, whether or not your own Gmail is connected.
+    if (head === "brief" && method === "GET") {
+      const inbox = (await getMailbox(db, me)) ? await listInbox(db, me) : [];
+      return json(200, { items: buildBrief(await listDeals(db), await listRecentDealThreads(db), inbox, me) });
+    }
+    if (head === "threads" && id && tail === "done" && method === "POST") {
+      // A linked email is shared with the team, so either person can tick its outstanding item off.
+      const mailbox = String(body.mailbox || me).toLowerCase();
+      if (!adminList(env.ADMIN_EMAILS).includes(mailbox)) return json(404, { error: "That email isn't on a deal any more." });
+      try {
+        const dealId = await clearOwe(db, mailbox, id);
+        if (dealId) await logEvent(db, dealId, me, "Marked an outstanding email item as handled");
+      } catch (e) { if (e instanceof MailError) return json(404, { error: e.message }); throw e; }
+      return json(200, { ok: true });
     }
     if (head === "gmail" || head === "inbox" || head === "threads") {
       if (!mail) return json(503, { error: "Email isn't set up on this site yet." });
@@ -185,17 +289,32 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
             await updateDeal(db, deal.id, { contact_email: l.email, ...(deal.contact_name || !l.name ? {} : { contact_name: l.name }) }, "Email");
             deal.contact_email = l.email;
           }
-          // Claude reads what's waiting and addressed to this person: a new deal, about a company on the desk, or neither,
-          // and whether it's waiting on a reply. Ten at a time, so no answer is cut short.
+          // Claude reads the text of this person's recent emails. Two jobs, a few threads per call so no answer is cut short:
+          //  - what's waiting in the Inbox: a new deal, about a company on the desk, or neither, and does it need a reply;
+          //  - what's on a deal and has changed: where it stands, and the one thing still outstanding.
+          // The text is held for this request only. What's stored is Claude's one-line answers.
+          const owner = firstNameOf(me);
           const onDesk = deals.filter((d) => d.stage !== "passed" && d.stage !== "rejected");
-          const todo = await unjudged(db, me, 30);
-          for (let at = 0; at < todo.length; at += 10) {
-            const batch = todo.slice(at, at + 10);
-            const { system, user } = guessPrompt(batch, onDesk, firstNameOf(me));
-            const guesses = parseGuesses((await askClaude(system, user).catch((e) => { console.error("inbox read failed", e); return null; })) || "", batch.length, onDesk.map((d) => d.id));
-            for (const [n, g] of guesses.entries()) if (g) await saveGuess(db, me, batch[n].thread_id, g);
-          }
-          return json(200, { queued: r.queued.length, linked: r.linked, moved, more: r.more, mail: await mailStatus(db, me, true) });
+          const todo = await unjudged(db, me, 10);
+          const toRead = await dealThreadsToRead(db, me, 8);
+          const missing = [...todo, ...toRead].map((t) => t.thread_id).filter((t) => !r.texts.has(t)).slice(0, 10);
+          const texts = new Map([...r.texts, ...(await fetchTexts(fetch, r.token, me, missing))]);
+          const chunks = <T,>(list: T[], n: number) => Array.from({ length: Math.ceil(list.length / n) }, (_, k) => list.slice(k * n, k * n + n));
+          const ask = (p: { system: string; user: string }) => askClaude(p.system, p.user).catch((e) => { console.error("email read failed", e); return null; });
+          let read = 0;
+          await Promise.all([
+            ...chunks(todo, 5).map(async (batch) => {
+              const answer = await ask(guessPrompt(batch.map((t) => ({ ...t, text: texts.get(t.thread_id) })), onDesk, owner));
+              for (const [n, g] of parseGuesses(answer || "", batch.length, onDesk.map((d) => d.id)).entries()) if (g) { await saveGuess(db, me, batch[n].thread_id, g); read++; }
+            }),
+            ...chunks(toRead, 4).map(async (batch) => {
+              const answer = await ask(readPrompt(batch.map((t) => ({ ...t, text: texts.get(t.thread_id), company: deals.find((d) => d.id === t.deal_id)?.company || "" })), owner));
+              for (const [n, g] of parseReadings(answer || "", batch.length).entries()) if (g) { await saveReading(db, me, batch[n], g); read++; }
+            }),
+          ]);
+          // More to do when Gmail had more than one round's worth, or Claude got through a full round and may have more waiting.
+          const more = r.more || (read > 0 && (todo.length === 10 || toRead.length === 8));
+          return json(200, { queued: r.queued.length, linked: r.linked, moved, read, more, mail: await mailStatus(db, me, true) });
         }
         if (head === "gmail" && id === "draft" && method === "POST") {
           const { deal } = await getDeal(db, String(body.deal_id || ""));
@@ -287,12 +406,15 @@ type ThreadOut = {
   last_from_me: boolean; messages: number; guess: string | null; guess_company: string | null; guess_why: string | null; guess_deal_id: string | null;
   /** Where it sits in the Inbox tab: reply | waiting | hidden, and for hidden ones, why. */
   place: string; hidden_why: string | null;
+  /** From Claude's read of a linked thread: where it stands, and what is still outstanding and on whose side. */
+  gist: string | null; owe: string | null; owe_side: string | null;
 };
 const firstNameOf = (email: string) => { const n = email.split("@")[0].split(/[._-]/)[0]; return n.charAt(0).toUpperCase() + n.slice(1); };
 const publicThread = (t: Awaited<ReturnType<typeof listInbox>>[number]): ThreadOut => ({
   id: t.thread_id, mailbox: t.mailbox, subject: t.subject, from_name: t.from_name, from_email: t.from_email, snippet: t.snippet,
   last_at: t.last_at, last_from_me: Boolean(t.last_from_me), messages: t.messages, guess: t.guess, guess_company: t.guess_company, guess_why: t.guess_why, guess_deal_id: t.guess_deal_id,
   place: inboxPlace(t),
+  gist: t.gist, owe: t.owe, owe_side: t.owe_side,
   hidden_why: t.recurring ? "Recurring report" : !t.direct ? "You're only copied" : t.guess === "not" ? t.guess_why || "Not about a deal" : null,
 });
 

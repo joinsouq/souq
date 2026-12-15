@@ -182,6 +182,34 @@ export async function listFolder(folderId: string): Promise<DriveFile[]> {
   return ((await res.json()) as any).files || [];
 }
 
+/** One file's name and type, for a Drive link that points at a single document. */
+export async function fileMeta(id: string): Promise<DriveFile | null> {
+  try { return (await (await drive(`/files/${id}?fields=id,name,mimeType,size`)).json()) as DriveFile; } catch { return null; }
+}
+
+/** A folder's files, with the ones in its subfolders, each with its path ("Documents/Bank statement.pdf"). */
+export async function listTree(folderId: string, depth = 2, cap = 200): Promise<(DriveFile & { path: string })[]> {
+  const out: (DriveFile & { path: string })[] = [];
+  const walk = async (id: string, prefix: string, left: number) => {
+    for (const f of await listFolder(id)) {
+      if (out.length >= cap) return;
+      if (f.mimeType === "application/vnd.google-apps.folder") { if (left > 0) await walk(f.id, `${prefix}${f.name}/`, left - 1); continue; }
+      out.push({ ...f, path: prefix + f.name });
+    }
+  };
+  await walk(folderId, "", depth);
+  return out;
+}
+
+/** Folders in the shared drive whose name contains the given words: candidates for a client's folder. */
+export async function searchFolders(term: string): Promise<{ id: string; name: string; url: string }[]> {
+  const safe = term.replace(/[\\']/g, " ").trim();
+  if (safe.length < 3) return [];
+  const q = encodeURIComponent(`name contains '${safe}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false`);
+  const res = await drive(`/files?q=${q}&fields=files(id,name)&includeItemsFromAllDrives=true&corpora=drive&driveId=${env("GOOGLE_DRIVE_ID")}&pageSize=8`);
+  return (((await res.json()) as any).files || []).map((f: { id: string; name: string }) => ({ id: f.id, name: f.name, url: folderUrl(f.id) }));
+}
+
 /** Finds a folder by exact name anywhere in the shared drive. */
 export async function findFolder(name: string): Promise<string | null> {
   const q = encodeURIComponent(`name = '${name.replace(/'/g, "\\'")}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false`);
@@ -406,6 +434,12 @@ export async function sectionForStage(stage: Stage): Promise<string> {
     }
   }
 }
+/** The comments people wrote on a card, oldest first, as "Name (date): text". */
+export async function taskComments(taskGid: string): Promise<string[]> {
+  const stories = (await asana(`/tasks/${taskGid}/stories?opt_fields=text,resource_subtype,created_by.name,created_at&limit=100`)) as
+    { text?: string; resource_subtype?: string; created_by?: { name?: string }; created_at?: string }[];
+  return stories.filter((s) => s.resource_subtype === "comment_added" && s.text).map((s) => `${s.created_by?.name || "Someone"} (${String(s.created_at || "").slice(0, 10)}): ${s.text}`);
+}
 export const getStory = (storyGid: string) =>
   asana(`/stories/${storyGid}?opt_fields=text,resource_subtype,created_by.name`) as Promise<{
     text?: string; resource_subtype?: string; created_by?: { name?: string };
@@ -427,6 +461,21 @@ export async function askClaude(system: string, user: string): Promise<string | 
     }),
   });
   if (!res.ok) throw new Error(`Claude ${res.status}: ${await res.text()}`);
+  const j = (await res.json()) as any;
+  return (j.content || []).filter((c: { type: string }) => c.type === "text").map((c: { text: string }) => c.text).join("\n").trim();
+}
+
+/** A conversation with Claude where a turn can carry documents. Returns null when Claude isn't set up on this site. */
+export async function askClaudeChat(system: string, messages: { role: "user" | "assistant"; content: unknown }[], maxTokens = 3000): Promise<string | null> {
+  const key = process.env.ANTHROPIC_API_KEY;
+  if (!key) return null;
+  const res = await fetch("https://api.anthropic.com/v1/messages", {
+    method: "POST",
+    signal: AbortSignal.timeout(120_000),
+    headers: { "x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json" },
+    body: JSON.stringify({ model: process.env.ANTHROPIC_MODEL || "claude-sonnet-5-5", max_tokens: maxTokens, system, messages }),
+  });
+  if (!res.ok) throw new Error(`Claude ${res.status}: ${(await res.text()).slice(0, 300)}`);
   const j = (await res.json()) as any;
   return (j.content || []).filter((c: { type: string }) => c.type === "text").map((c: { text: string }) => c.text).join("\n").trim();
 }

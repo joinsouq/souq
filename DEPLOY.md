@@ -162,13 +162,15 @@ Each person can connect their own Gmail from the desk's **Inbox** tab. The desk 
 - flips "whose move" when a linked thread gets new mail (they wrote: ours; we wrote: theirs), on the desk and on the Asana card;
 - saves a drafted reply to that person's Gmail drafts. It has no permission to send.
 
-What never reaches the Inbox tab: Gmail's Promotions, Social, Forums and Updates categories, automated senders (no-reply, security, receipts), and mass mail (anything with an unsubscribe header, bulk or auto-submitted). What is kept but folded away under "Kept out of your way": mail the person is only copied on, recurring reports (three or more waiting emails with the same subject once dates are taken out), and emails Claude judged not to be about a deal. "Hide this sender" keeps one sender out for good (table `mail_mutes`). Only "Needs your reply" counts toward the badge.
+What never reaches the Inbox tab: Gmail's Promotions, Social, Forums and Updates categories, automated senders (no-reply, security, receipts), mass mail (anything with an unsubscribe header, bulk or auto-submitted), and dated reports that keep coming (three or more emails with the same subject once dates and numbers are taken out, such as daily snapshots). Reports are never linked to a deal either, even from a deal's contact. What is kept but folded away under "Kept out of your way": mail the person is only copied on, and emails Claude judged not to be about a deal. "Hide this sender" keeps one sender out for good (table `mail_mutes`). Only "Needs your reply" counts toward the badge.
 
-A deal with no contact email is matched by name instead: the sender's name, their own domain, or a Gmail-style mailbox name has to be the company name (or one begins with the other), and only one open deal may fit. The sender then becomes that deal's contact, so later emails link by address.
+A thread is linked to a deal by its contact's email, or by name: the sender's name, their own domain, or a Gmail-style mailbox name has to be the company name (or one begins with the other), and only one open deal may fit. If the deal had no contact email, the sender becomes its contact.
 
-Message bodies are never stored. For emails written to the person that don't match a deal, the sender, subject and preview line go to Claude, along with the names of the companies on the desk, to judge whether it is a new deal, about an existing one, or neither, and whether it is waiting on a reply. Each person's Google token is stored encrypted with a key derived from `INTAKE_SECRET`, so changing that secret disconnects everyone's Gmail (they just connect again).
+**Claude reads the text of recent email.** The desk looks back two weeks. When a mailbox is checked, the text of two kinds of thread goes to Claude: email a person wrote directly to the mailbox's owner that isn't on a deal yet (to decide new deal / about an existing deal / neither, and whether it needs a reply), and email linked to a deal that has changed since it was last read (to note where it stands and the one thing still outstanding, and on whose side). The text is held for that request only and is never stored. What is stored is Claude's short notes (`gist`, `owe`, `owe_side`, `guess_why`). Notes on a deal's emails are visible to the whole team, like the thread's subject line. Notes on unlinked email stay private to the mailbox's owner. Follow-up drafts are given the notes for that deal.
 
-Code: `functions/_lib/mail.ts`, tables in `migrations/0002_mail.sql` and `migrations/0003_mail_relevance.sql` (both already applied to `souq-deals`).
+**The brief** at the top of the Today tab ("From your emails") is assembled from those notes with no further call to Claude: what we still owe, who replied, companies that look new, and who to chase. "Already done" ticks an item off and stops it being raised again.
+
+Code: `functions/_lib/mail.ts`, tables in `migrations/0002_mail.sql` and `migrations/0003_mail_relevance.sql` and `migrations/0004_mail_reading.sql` (all already applied to `souq-deals`).
 
 Already done in Google Cloud (project `crafty-shield-512200-c5`): the app is **Internal** (only accounts in Souq's Google Workspace), the Gmail API is on, and the client's redirect URIs are set. The one thing left:
 
@@ -179,6 +181,27 @@ Already done in Google Cloud (project `crafty-shield-512200-c5`): the app is **I
 If Google blocks the consent screen with "access blocked" for Gmail, the Workspace admin needs to allow it once: admin.google.com > Security > API controls > App access control > mark "Souq Deal Desk" as trusted.
 
 Mailboxes are checked when their owner opens the desk and from "Check email now". There's no background schedule yet.
+
+### Ask (the Claude chat)
+
+The **Ask** tab is a chat with Claude that looks at one client at a time. Pick a client on the left and Claude is given, for that client only:
+
+- the desk record, notes and history;
+- what was noted from the emails linked to the deal;
+- the Asana card's description and comments;
+- the files in the client's Drive folder (the deal's "Drive link"), including subfolders such as `Documents`.
+
+Claude doesn't open every file on every question. With more than four readable files it first picks the ones the question needs (at most six), and files opened earlier in a conversation stay open for follow-ups. PDFs, images, Google Docs and Sheets, Word, Excel, CSV and text can be read; each answer lists what was read and anything that couldn't be.
+
+The scoping is done in code, not by asking Claude nicely: the only files it can be handed are the ones listed in that client's own folder (`filesToOpen` in `functions/_lib/chat.ts`), so nothing written in a document or typed in a question can pull in another client's files. It is read-only: it can't send email or change the desk, Drive or Asana.
+
+"All clients" answers across the desk from records and email notes, with no documents.
+
+A deal with no Drive link gets folders from the Souq Clients drive with the company's name offered as candidates; "Use this" saves it as the deal's Drive link. A Drive link that points at one Google Doc gives Claude that one document. Files must be reachable by the site's Google service account (the same one the upload flow uses), which means inside the Souq Clients shared drive.
+
+Conversations are not stored: they live in the browser tab and clear when the desk is closed. Document contents go to Claude to answer the question and are not kept by the site. No new secrets or tables: it uses `ANTHROPIC_API_KEY`, `GOOGLE_SERVICE_ACCOUNT_KEY`, `GOOGLE_DRIVE_ID` and `ASANA_TOKEN`, which the site already has.
+
+Code: `functions/_lib/chat.ts` (what Claude is shown and allowed to open), `chat` routes in `functions/api/admin/[[route]].ts`, reader shared with underwriting in `functions/_lib/underwrite.ts`.
 
 ### How it stays in step with Asana (until Asana is retired)
 

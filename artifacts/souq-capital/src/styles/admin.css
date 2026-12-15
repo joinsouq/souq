@@ -65,7 +65,7 @@
 }
 .dd-brand { display: flex; align-items: center; gap: .75rem; font-weight: 500; }
 .dd-brand > span { padding-left: .75rem; border-left: 1px solid var(--dd-line); white-space: nowrap; }
-.dd-tabs { display: flex; gap: .2rem; margin-left: .75rem; padding: .2rem; background: var(--dd-raise); border-radius: 999px; }
+.dd-tabs { display: flex; gap: .2rem; margin-left: .75rem; padding: .2rem; background: var(--dd-raise); border-radius: 999px; max-width: 100%; overflow-x: auto; scrollbar-width: none; }
 .dd-tabs button { min-height: 32px; padding: 0 .9rem; border: 0; border-radius: 999px; background: none; color: var(--dd-muted); font: inherit; font-weight: 500; cursor: pointer; white-space: nowrap; }
 .dd-tabs button:hover { color: var(--dd-text); }
 .dd-tabs button[aria-pressed="true"] { background: var(--dd-panel); color: var(--dd-text); box-shadow: 0 1px 2px rgb(0 0 0 / .18); }
@@ -371,6 +371,64 @@ button.dd-ball:hover { border-color: var(--dd-line); background: var(--dd-raise)
 .dd-mail .dd-actions { margin-top: .55rem; flex-wrap: wrap; gap: .5rem .9rem; }
 .dd-mail .dd-sort { max-width: 16rem; }
 .dd-ontrack .dd-mails { margin-top: .8rem; }
+.dd-brief { margin-bottom: 2rem; padding: 1.1rem 1.2rem; border: 1px solid var(--dd-line); border-radius: 16px; background: var(--dd-panel); max-width: 64rem; }
+.dd-brief h2 { display: flex; align-items: center; gap: .5rem; font-size: 1.1rem; font-weight: 600; }
+.dd-brief > .dd-small { margin: .15rem 0 .5rem; }
+.dd-brief ul { display: grid; }
+.dd-brief-item { display: grid; grid-template-columns: 7.2rem minmax(0, 1fr) auto; align-items: center; gap: .4rem 1rem; padding: .75rem 0; border-top: 1px solid var(--dd-line); }
+.dd-brief-tag { justify-self: start; padding: .1rem .5rem; border: 1px solid var(--dd-line); border-radius: 999px; font-size: 11.5px; font-weight: 600; letter-spacing: .02em; white-space: nowrap; color: var(--dd-muted); }
+.dd-brief-owe .dd-brief-tag, .dd-brief-replied .dd-brief-tag { border-color: transparent; background: var(--souq-coral); color: #17110e; }
+.dd-brief-body p { overflow-wrap: anywhere; }
+.dd-brief-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: .4rem .8rem; }
+.dd-brief-actions .dd-btn { padding: .35rem .8rem; font-size: 13.5px; }
+.dd-owe { font-size: 13.5px; }
+@media (max-width: 760px) {
+  .dd-brief-item { grid-template-columns: minmax(0, 1fr); }
+  .dd-brief-actions { justify-content: flex-start; }
+}
+/* Ask: clients down the left, the conversation on the right */
+.dd-ask { display: grid; grid-template-columns: 15rem minmax(0, 1fr); gap: 1.25rem; align-items: start; }
+.dd-ask-clients { position: sticky; top: 5rem; display: grid; gap: .6rem; max-height: calc(100vh - 7rem); overflow-y: auto; padding-right: .25rem; }
+.dd-ask-clients ul { display: grid; gap: 2px; }
+.dd-ask-clients li button { display: grid; gap: 1px; width: 100%; padding: .5rem .7rem; border: 0; border-radius: 10px; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.dd-ask-clients li button:hover { background: var(--dd-raise); }
+.dd-ask-clients li button[aria-selected="true"] { background: var(--dd-panel); box-shadow: inset 0 0 0 1px var(--dd-line); }
+.dd-ask-clients li button strong { font-weight: 550; overflow-wrap: anywhere; }
+.dd-ask-clients li button span { font-size: 12.5px; }
+.dd-ask-label { margin-top: .7rem; padding: 0 .7rem .15rem; font-size: 11.5px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--dd-muted); }
+.dd-ask-select { display: none; }
+.dd-ask-chat { display: grid; gap: .9rem; min-width: 0; padding: 1.2rem 1.3rem; border: 1px solid var(--dd-line); border-radius: 16px; background: var(--dd-panel); }
+.dd-ask-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 1rem; }
+.dd-ask-head h1 { font-size: 1.5rem; }
+.dd-ask-sources { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .5rem; }
+.dd-ask-sources p { flex-basis: 100%; }
+.dd-src { padding: .15rem .6rem; border: 1px solid var(--dd-line); border-radius: 999px; font-size: 12.5px; color: inherit; text-decoration: none; white-space: nowrap; }
+a.dd-src:hover { background: var(--dd-raise); }
+.dd-src-off { color: var(--dd-muted); border-style: dashed; }
+.dd-ask-warn { color: var(--dd-muted); }
+.dd-ask-cand { display: inline-flex; align-items: center; gap: .4rem; margin: .2rem .8rem .2rem 0; }
+.dd-ask-cand .dd-btn { padding: .2rem .6rem; font-size: 12.5px; }
+.dd-ask-log { display: grid; gap: .8rem; align-content: start; min-height: 16rem; max-height: calc(100vh - 26rem); overflow-y: auto; padding: .2rem .1rem; }
+.dd-ask-start { display: grid; gap: .7rem; align-content: center; justify-items: center; min-height: 14rem; min-width: 0; text-align: center; }
+.dd-ask-start div { display: flex; flex-wrap: wrap; justify-content: center; gap: .5rem; max-width: min(44rem, 100%); }
+.dd-ask-start .dd-btn { max-width: 100%; height: auto; min-height: 2.25rem; font-size: 13.5px; white-space: normal; text-align: center; }
+.dd-turn { display: grid; gap: .35rem; max-width: min(46rem, 92%); padding: .7rem .95rem; border-radius: 14px; }
+.dd-turn p { white-space: pre-wrap; overflow-wrap: anywhere; }
+.dd-turn-user { justify-self: end; background: var(--dd-raise); }
+.dd-turn-assistant { justify-self: start; border: 1px solid var(--dd-line); background: var(--dd-bg); }
+.dd-turn-failed { border-style: dashed; color: var(--dd-muted); }
+.dd-ask-form { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .6rem; align-items: end; }
+.dd-ask-form textarea { resize: vertical; min-height: 2.9rem; }
+.dd-ask-foot { margin-top: -.4rem; }
+@media (max-width: 860px) {
+  .dd-ask { grid-template-columns: minmax(0, 1fr); }
+  .dd-ask-clients { position: static; max-height: none; }
+  .dd-ask-clients ul, .dd-ask-clients input[type="search"] { display: none; }
+  .dd-ask-select { display: block; }
+  .dd-ask-log { max-height: none; }
+  .dd-tabs { margin-left: 0; }
+  .dd-tabs button { padding: 0 .7rem; }
+}
 .dd-mailgroup { margin-bottom: 1.8rem; }
 .dd-mailgroup h2 { display: flex; align-items: center; gap: .5rem; margin-bottom: .6rem; font-size: 1.05rem; font-weight: 600; }
 .dd-mailgroup > .dd-small { margin: -.35rem 0 .7rem; }

@@ -61,17 +61,19 @@ async function findChildFolder(parent: string, name: string, depth: number): Pro
 
 // ---------------------------------------------------------------- Documents -> Claude
 
-type Block =
+export type Block =
   | { type: "text"; text: string }
   | { type: "document"; source: { type: "base64"; media_type: "application/pdf"; data: string }; title: string }
   | { type: "image"; source: { type: "base64"; media_type: string; data: string } };
 
-const MAX_BINARY = 22 * 1024 * 1024; // base64 PDFs + images, under Claude's 32 MB request cap
-const MAX_TEXT = 500_000;            // characters of extracted text
+const MAX_BINARY_DEFAULT = 22 * 1024 * 1024; // base64 PDFs + images, under Claude's 32 MB request cap
+const MAX_TEXT_DEFAULT = 500_000;            // characters of extracted text
 const IMAGE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 
-/** Turns a folder's files into Claude content blocks, within size limits. */
-async function filesToBlocks(files: DriveFile[], label: string) {
+/** Turns a folder's files into Claude content blocks, within size limits (smaller ones can be passed for a quick read). */
+export async function filesToBlocks(files: DriveFile[], label: string, limits: { binary?: number; text?: number } = {}) {
+  const MAX_BINARY = limits.binary ?? MAX_BINARY_DEFAULT;
+  const MAX_TEXT = limits.text ?? MAX_TEXT_DEFAULT;
   const blocks: Block[] = [];
   const skipped: string[] = [];
   let binary = 0;

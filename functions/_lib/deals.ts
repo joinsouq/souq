@@ -235,7 +235,7 @@ export const logEvent = (db: Db, id: string, who: string, text: string) => event
  * What Claude is asked when someone presses "Draft a follow-up". The draft is
  * only ever shown on the desk for the team to copy or edit; nothing is sent.
  */
-export function draftPrompt(deal: Deal, events: DealEvent[], who: string, today: string): { system: string; user: string } {
+export function draftPrompt(deal: Deal, events: DealEvent[], who: string, today: string, emails: string[] = []): { system: string; user: string } {
   const sender = who.split("@")[0].split(/[._-]/)[0];
   const name = sender.charAt(0).toUpperCase() + sender.slice(1);
   const system = [
@@ -265,7 +265,7 @@ export function draftPrompt(deal: Deal, events: DealEvent[], who: string, today:
 
   return {
     system,
-    user: `Draft the follow-up email to send now.\n\n<deal_record>\n${facts.join("\n")}${notes.length ? `\n\nRecent notes, newest first:\n${notes.join("\n")}` : ""}\n</deal_record>`,
+    user: `Draft the follow-up email to send now.\n\n<deal_record>\n${facts.join("\n")}${notes.length ? `\n\nRecent notes, newest first:\n${notes.join("\n")}` : ""}${emails.length ? `\n\nWhere the email conversations stand, newest first:\n${emails.slice(0, 6).map((e) => `- ${e.slice(0, 500)}`).join("\n")}` : ""}\n</deal_record>`,
   };
 }
 

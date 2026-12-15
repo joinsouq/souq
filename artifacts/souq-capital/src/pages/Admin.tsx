@@ -360,9 +360,58 @@ function DealCard({ deal: d, kind, onOpen, onFlip, onDraft }: { deal: Deal; kind
 }
 
 /** The home view: what needs doing today, in plain words, most urgent first. */
-function Today({ deals, me, mine, onOpen, onFlip, onDraft, onAdd, onSee }: {
+// ---- The brief: what Claude found in the emails ---------------------------------------
+
+type BriefItem = {
+  kind: "owe" | "replied" | "new" | "about" | "chase"; text: string; detail: string | null;
+  deal_id: string | null; company: string; thread_id: string; mailbox: string; at: string | null; mine: boolean;
+};
+const BRIEF_TAG: Record<BriefItem["kind"], string> = { owe: "You owe", replied: "They replied", new: "New company", about: "Not linked yet", chase: "Chase" };
+
+function Brief({ stamp, onOpen, onDraft, onInbox, onFail }: {
+  /** Changes whenever email is checked or a deal changes, so the list is fetched again. */
+  stamp: string; onOpen: (id: string) => void; onDraft: (id: string) => void; onInbox: () => void; onFail: (e: unknown) => void;
+}) {
+  const [items, setItems] = useState<BriefItem[] | null>(null);
+  useEffect(() => {
+    let live = true;
+    api<{ items: BriefItem[] }>("brief").then((r) => { if (live) setItems(r.items); }).catch(() => { if (live) setItems([]); });
+    return () => { live = false; };
+  }, [stamp]);
+  if (!items || items.length === 0) return null;
+
+  async function done(it: BriefItem) {
+    setItems((all) => (all || []).filter((x) => x !== it));
+    try { await api(`threads/${it.thread_id}/done`, "POST", { mailbox: it.mailbox }); } catch (e) { onFail(e); }
+  }
+  return (
+    <section className="dd-brief" aria-label="From your emails">
+      <h2>From your emails <span className="dd-group-n">{items.length}</span></h2>
+      <p className="dd-muted dd-small">What Claude found reading the last two weeks of deal email.</p>
+      <ul>
+        {items.map((it) => (
+          <li key={`${it.kind}:${it.mailbox}:${it.thread_id}`} className={`dd-brief-item dd-brief-${it.kind}`}>
+            <span className="dd-brief-tag">{it.kind === "owe" && !it.mine ? "Owed" : BRIEF_TAG[it.kind]}</span>
+            <div className="dd-brief-body">
+              <p>{it.text}</p>
+              {it.detail && <p className="dd-muted dd-small">{it.detail}</p>}
+            </div>
+            <div className="dd-brief-actions">
+              {it.deal_id && it.kind !== "about" && <button type="button" className="dd-btn dd-btn-primary" onClick={() => onDraft(it.deal_id!)}>{it.kind === "chase" ? "Draft a nudge" : "Draft the reply"}</button>}
+              {it.deal_id && it.kind !== "about" && <button type="button" className="dd-btn" onClick={() => onOpen(it.deal_id!)}>Open deal</button>}
+              {(it.kind === "new" || it.kind === "about") && <button type="button" className="dd-btn dd-btn-primary" onClick={onInbox}>{it.kind === "new" ? "Add it from Inbox" : "Link it from Inbox"}</button>}
+              {(it.kind === "owe" || it.kind === "chase") && <button type="button" className="dd-link" onClick={() => done(it)}>Already done</button>}
+            </div>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
+function Today({ deals, me, mine, onOpen, onFlip, onDraft, onAdd, onSee, brief }: {
   deals: Deal[]; me: Me; mine: boolean; onOpen: (id: string) => void; onFlip: (d: Deal) => void; onDraft: (id: string) => void;
-  onAdd: () => void; onSee: (f: Filter) => void;
+  onAdd: () => void; onSee: (f: Filter) => void; brief?: ReactNode;
 }) {
   const open = deals.filter(isOpen);
   const longestWaiting = (a: Deal, b: Deal) => a.updated_at.localeCompare(b.updated_at);
@@ -416,6 +465,8 @@ function Today({ deals, me, mine, onOpen, onFlip, onDraft, onAdd, onSee }: {
         </div>
       </section>
 
+      {brief}
+
       {deals.length === 0 && (
         <div className="dd-empty">
           <p>No deals on the desk yet.</p>
@@ -456,6 +507,7 @@ type MailThread = {
   id: string; mailbox: string; subject: string | null; from_name: string | null; from_email: string | null; snippet: string | null;
   last_at: string | null; last_from_me: boolean; messages: number; guess: "deal" | "existing" | "not" | null; guess_company: string | null; guess_why: string | null;
   guess_deal_id?: string | null; place?: "reply" | "waiting" | "hidden"; hidden_why?: string | null;
+  gist?: string | null; owe?: string | null; owe_side?: "us" | "them" | null;
 };
 type Seed = { thread: MailThread; company: string };
 
@@ -485,7 +537,7 @@ function ConnectMail({ mail }: { mail: MailStatus }) {
         <li><strong>Keeps "whose move" honest.</strong> When they reply, the deal flips to "We owe a reply". When you answer, it flips back.</li>
         <li><strong>Saves drafts, never sends.</strong> A drafted reply lands in your Gmail drafts, on the right thread, for you to send.</li>
         <li><strong>This tab is private to you.</strong> The team only sees an email once it's linked to a deal, and then only who it's with, the subject and a one-line preview.</li>
-        <li><strong>What leaves the desk.</strong> For emails that don't match a deal, the sender, subject and preview line go to Claude, along with the names of the companies on the desk, to judge whether it's about a deal and needs a reply. Message bodies are never stored or sent.</li>
+        <li><strong>Claude reads your recent email.</strong> For the last two weeks of email that people wrote to you, and email on your deals, the text goes to Claude to work out what it's about, whether it needs a reply, and what is still owed. Newsletters, receipts and reports are skipped. The text itself is never stored on the desk: only Claude's one-line notes are, and the notes on a deal's emails are shown to the team.</li>
       </ul>
       {mail.ready
         ? <a className="dd-btn dd-btn-primary" href="/api/admin/gmail/start">{mail.reconnect ? "Reconnect Gmail" : "Connect Gmail"}</a>
@@ -618,6 +670,176 @@ function Inbox({ mail, deals, checking, onCheck, onAdd, onChanged, onFail }: {
   );
 }
 
+// ---- Ask: a chat with Claude, one client at a time --------------------------------------
+
+type AskTurn = { role: "user" | "assistant"; content: string; opened?: { id: string; path: string }[]; skipped?: string[]; failed?: boolean };
+type AskSources = {
+  drive: { url: string | null; kind: "folder" | "file" | null; problem: string | null; files: { id: string; path: string; readable: boolean }[]; candidates: { id: string; name: string; url: string }[] };
+  asana: string | null; emails: number; notes: number;
+};
+const ALL = ""; // the "All clients" conversation
+const STARTERS_ONE = ["Where does this deal stand, and what's next?", "What documents are still missing?", "Summarise their financials from the documents.", "What have we promised them, and what have they promised us?"];
+const STARTERS_ALL = ["What needs attention this week?", "Which clients are waiting on us?", "Who has gone quiet?"];
+
+function Ask({ deals, start, onOpenDeal, onLinked, onFail }: {
+  deals: Deal[]; start: string | null; onOpenDeal: (id: string) => void; onLinked: (d: Deal) => void; onFail: (e: unknown) => void;
+}) {
+  const [client, setClient] = useState<string>(start || ALL);
+  const [find, setFind] = useState("");
+  // Conversations live in this tab only: switching clients keeps each one, closing the desk clears them all.
+  const [talks, setTalks] = useState<Record<string, AskTurn[]>>({});
+  const [sources, setSources] = useState<Record<string, AskSources | "loading" | "failed">>({});
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState<string | null>(null);
+  const end = useRef<HTMLDivElement>(null);
+  const box = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => { if (start) setClient(start); }, [start]);
+  const deal = deals.find((d) => d.id === client);
+  const turns = talks[client] || [];
+
+  const loadSources = useCallback(async (id: string) => {
+    setSources((all) => ({ ...all, [id]: "loading" }));
+    try { const got = await api<AskSources>("chat/sources", "POST", { deal_id: id }); setSources((all) => ({ ...all, [id]: got })); }
+    catch { setSources((all) => ({ ...all, [id]: "failed" })); }
+  }, []);
+  useEffect(() => { if (client && !sources[client]) loadSources(client); }, [client, sources, loadSources]);
+  useEffect(() => { end.current?.scrollIntoView({ block: "end" }); }, [turns.length, busy]);
+  useEffect(() => { box.current?.focus(); }, [client]);
+
+  async function ask(question: string) {
+    const q = question.trim();
+    if (!q || busy) return;
+    const id = client;
+    const next = [...(talks[id] || []), { role: "user" as const, content: q }];
+    setTalks((all) => ({ ...all, [id]: next }));
+    setText(""); setBusy(id);
+    const say = (turn: AskTurn) => setTalks((all) => ({ ...all, [id]: [...(all[id] || []), turn] }));
+    try {
+      const sent = next.filter((t) => !t.failed).map((t) => ({ role: t.role, content: t.content }));
+      // Files opened earlier in this conversation stay open, so follow-up questions don't lose them.
+      const keep = [...new Set(next.flatMap((t) => (t.opened || []).map((f) => f.id)))];
+      const r = await api<{ reply: string; opened: { id: string; path: string }[]; skipped: string[] }>("chat", "POST", { deal_id: id || null, messages: sent, keep });
+      say({ role: "assistant", content: r.reply, opened: r.opened, skipped: r.skipped });
+    } catch (e) {
+      const err = e as ApiError;
+      if (err.status === 401) onFail(e);
+      say({ role: "assistant", content: err.data?.error || "That didn't go through. Try again.", failed: true });
+    }
+    setBusy(null);
+  }
+  async function useFolder(c: { url: string }) {
+    if (!deal) return;
+    try {
+      const r = await api<{ deal: Deal }>(`deals/${deal.id}`, "PATCH", { drive_url: c.url });
+      onLinked(r.deal); loadSources(deal.id);
+    } catch (e) { onFail(e); }
+  }
+
+  const match = (d: Deal) => !find.trim() || d.company.toLowerCase().includes(find.trim().toLowerCase());
+  const byName = (a: Deal, b: Deal) => a.company.localeCompare(b.company);
+  const open = deals.filter((d) => isOpen(d) && match(d)).sort(byName);
+  const live = deals.filter((d) => d.stage === "live" && match(d)).sort(byName);
+  const shut = deals.filter((d) => isClosedStage(d.stage) && match(d)).sort(byName);
+  const pick = (d: Deal) => (
+    <li key={d.id}>
+      <button type="button" role="tab" aria-selected={client === d.id} onClick={() => setClient(d.id)}>
+        <strong>{d.company}</strong><span className="dd-muted">{STAGE_LABEL[d.stage]}{talks[d.id]?.length ? " · in progress" : ""}</span>
+      </button>
+    </li>
+  );
+  const src = client ? sources[client] : undefined;
+  const got = src && typeof src === "object" ? src : null;
+  const canRead = got ? got.drive.files.filter((f) => f.readable).length : 0;
+
+  return (
+    <div className="dd-ask">
+      <aside className="dd-ask-clients" aria-label="Clients">
+        <input className="dd-input" type="search" placeholder="Find a client" value={find} onChange={(e) => setFind(e.target.value)} aria-label="Find a client" />
+        <select className="dd-input dd-ask-select" value={client} onChange={(e) => setClient(e.target.value)} aria-label="Client">
+          <option value={ALL}>All clients</option>
+          {[...deals].sort(byName).map((d) => <option key={d.id} value={d.id}>{d.company}</option>)}
+        </select>
+        <ul role="tablist" aria-orientation="vertical">
+          <li><button type="button" role="tab" aria-selected={client === ALL} onClick={() => setClient(ALL)}><strong>All clients</strong><span className="dd-muted">Desk records only</span></button></li>
+          {open.length > 0 && <li className="dd-ask-label">Open</li>}
+          {open.map(pick)}
+          {live.length > 0 && <li className="dd-ask-label">Live</li>}
+          {live.map(pick)}
+          {shut.length > 0 && <li className="dd-ask-label">Parked and rejected</li>}
+          {shut.map(pick)}
+        </ul>
+      </aside>
+
+      <section className="dd-ask-chat" aria-label={deal ? `Ask about ${deal.company}` : "Ask about all clients"}>
+        <header className="dd-ask-head">
+          <div>
+            <h1>{deal ? deal.company : "All clients"}</h1>
+            <p className="dd-muted dd-small">
+              {deal ? `Claude only looks at ${deal.company} here: their Drive folder, Asana card, emails and desk notes.` : "Across every client, from the desk's records and email notes. Pick a client to bring in their documents."}
+            </p>
+          </div>
+          {deal && <button type="button" className="dd-btn" onClick={() => onOpenDeal(deal.id)}>Open deal</button>}
+        </header>
+
+        {deal && (
+          <div className="dd-ask-sources">
+            {src === "loading" && <span className="dd-muted dd-small">Checking what's on file…</span>}
+            {src === "failed" && <span className="dd-muted dd-small">Couldn't check what's on file. <button type="button" className="dd-link" onClick={() => loadSources(deal.id)}>Try again</button></span>}
+            {got && (
+              <>
+                {got.drive.url
+                  ? <a className="dd-src" href={got.drive.url} target="_blank" rel="noreferrer">Drive: {got.drive.problem ? "can't open" : got.drive.kind === "file" ? "1 document" : `${canRead} ${canRead === 1 ? "file" : "files"}`}</a>
+                  : <span className="dd-src dd-src-off">Drive: no folder linked</span>}
+                {got.asana ? <a className="dd-src" href={got.asana} target="_blank" rel="noreferrer">Asana card</a> : <span className="dd-src dd-src-off">No Asana card</span>}
+                <span className={`dd-src${got.emails ? "" : " dd-src-off"}`}>{got.emails} {got.emails === 1 ? "email thread" : "email threads"}</span>
+                <span className={`dd-src${got.notes ? "" : " dd-src-off"}`}>{got.notes} {got.notes === 1 ? "note" : "notes"}</span>
+                {got.drive.problem && <p className="dd-small dd-ask-warn">{got.drive.problem}</p>}
+                {!got.drive.url && got.drive.candidates.length > 0 && (
+                  <p className="dd-small dd-ask-warn">
+                    Is one of these their folder? {got.drive.candidates.map((c) => (
+                      <span key={c.id} className="dd-ask-cand"><a className="dd-link" href={c.url} target="_blank" rel="noreferrer">{c.name}</a> <button type="button" className="dd-btn" onClick={() => useFolder(c)}>Use this</button></span>
+                    ))}
+                  </p>
+                )}
+                {!got.drive.url && got.drive.candidates.length === 0 && <p className="dd-small dd-ask-warn">No folder with their name in the Souq Clients drive. Paste their folder link into "Drive link" on the deal and Claude can read it.</p>}
+              </>
+            )}
+          </div>
+        )}
+
+        <div className="dd-ask-log" aria-live="polite">
+          {turns.length === 0 && (
+            <div className="dd-ask-start">
+              <p className="dd-muted">{deal ? `Ask anything about ${deal.company}.` : "Ask anything across the desk."}</p>
+              <div>{(deal ? STARTERS_ONE : STARTERS_ALL).map((q) => <button key={q} type="button" className="dd-btn" onClick={() => ask(q)} disabled={Boolean(busy)}>{q}</button>)}</div>
+            </div>
+          )}
+          {turns.map((t, n) => (
+            <div key={n} className={`dd-turn dd-turn-${t.role}${t.failed ? " dd-turn-failed" : ""}`}>
+              <p>{t.content}</p>
+              {t.opened && t.opened.length > 0 && <p className="dd-small dd-muted">Read: {t.opened.map((f) => f.path).join(", ")}</p>}
+              {t.skipped && t.skipped.length > 0 && <p className="dd-small dd-ask-warn">Not read: {t.skipped.join("; ")}</p>}
+            </div>
+          ))}
+          {busy === client && <div className="dd-turn dd-turn-assistant dd-turn-wait"><p className="dd-muted">{deal ? "Reading their file…" : "Thinking…"}</p></div>}
+          <div ref={end} />
+        </div>
+
+        <form className="dd-ask-form" onSubmit={(e) => { e.preventDefault(); ask(text); }}>
+          <textarea
+            ref={box} className="dd-input" rows={2} value={text} placeholder={deal ? `Ask about ${deal.company}` : "Ask about all clients"} aria-label="Your question"
+            onChange={(e) => setText(e.target.value)}
+            onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); ask(text); } }}
+          />
+          <button type="submit" className="dd-btn dd-btn-primary" disabled={!text.trim() || Boolean(busy)}>{busy ? "Asking…" : "Ask"}</button>
+        </form>
+        <p className="dd-small dd-muted dd-ask-foot">Claude can read here but can't send or change anything. Conversations aren't saved: they clear when you close the desk.{turns.length > 0 && <> <button type="button" className="dd-link" onClick={() => setTalks((all) => ({ ...all, [client]: [] }))} disabled={Boolean(busy)}>Start over</button></>}</p>
+      </section>
+    </div>
+  );
+}
+
 // ---- The board: one column per stage, like the Asana pipeline -----------------------
 
 const boardOrder = (a: Deal, b: Deal) =>
@@ -699,13 +921,14 @@ function Board({ deals, onOpen, onMove, onFlip }: { deals: Deal[]; onOpen: (id: 
 
 // ---- The desk --------------------------------------------------------------------
 
-type View = "board" | "today" | "all" | "inbox";
+type View = "board" | "today" | "all" | "inbox" | "ask";
 type Undo = { id: string; patch: Patch };
 
 function Desk({ me, onSignedOut, theme, onTheme }: { me: Me; onSignedOut: () => void; theme: Theme; onTheme: () => void }) {
   const [deals, setDeals] = useState<Deal[] | null>(null);
   const [error, setError] = useState("");
   const [view, setView] = useState<View>("board");
+  const [askAbout, setAskAbout] = useState<string | null>(null);
   const [filter, setFilter] = useState<Filter>("open");
   const [sort, setSort] = useState<Sort>("due");
   const [mine, setMine] = useState(false);
@@ -842,7 +1065,7 @@ function Desk({ me, onSignedOut, theme, onTheme }: { me: Me; onSignedOut: () => 
     try {
       let queued = 0, linked = 0, moved = 0, waitingOn = 0;
       // A long backlog comes in batches; a few rounds catches most of it.
-      for (let round = 0; round < 4; round++) {
+      for (let round = 0; round < 6; round++) {
         const r = await api<{ queued: number; linked: number; moved: number; more: boolean; mail: MailStatus }>("gmail/sync", "POST", {});
         queued += r.queued; linked += r.linked; moved += r.moved;
         setMail(r.mail);
@@ -902,7 +1125,7 @@ function Desk({ me, onSignedOut, theme, onTheme }: { me: Me; onSignedOut: () => 
   }, []);
 
   const chip = (key: Filter, label: string) => (
-    <button key={key} type="button" className="dd-chip" aria-pressed={filter === key} onClick={() => setFilter(key)}>
+    <button key={key} type="button" className="dd-src" aria-pressed={filter === key} onClick={() => setFilter(key)}>
       <span className="dd-chip-n">{counts[key] ?? 0}</span>{label}
     </button>
   );
@@ -924,6 +1147,7 @@ function Desk({ me, onSignedOut, theme, onTheme }: { me: Me; onSignedOut: () => 
             <button type="button" aria-pressed={view === "today"} onClick={() => setView("today")}>Today</button>
             <button type="button" aria-pressed={view === "all"} onClick={() => setView("all")}>List</button>
             <button type="button" aria-pressed={view === "inbox"} onClick={() => setView("inbox")}>Inbox{mail.connected && mail.inbox > 0 && <span className="dd-badge">{mail.inbox}</span>}</button>
+            <button type="button" aria-pressed={view === "ask"} onClick={() => setView("ask")}>Ask</button>
           </nav>
         </div>
         <div className="dd-user">
@@ -981,6 +1205,10 @@ function Desk({ me, onSignedOut, theme, onTheme }: { me: Me; onSignedOut: () => 
           </>
         )}
 
+        {deals && view === "ask" && (
+          <Ask deals={deals} start={askAbout} onOpenDeal={(id) => openDeal(id)} onLinked={put} onFail={fail} />
+        )}
+
         {deals && view === "inbox" && (
           <Inbox
             mail={mail} deals={deals} checking={checking} onCheck={() => checkMail(false)} onFail={fail}
@@ -993,6 +1221,7 @@ function Desk({ me, onSignedOut, theme, onTheme }: { me: Me; onSignedOut: () => 
           <Today
             deals={scoped} me={me} mine={mine} onOpen={(id) => openDeal(id)} onFlip={flip} onDraft={(id) => openDeal(id, true)}
             onAdd={() => setAdding(true)} onSee={(f) => { setFilter(f); setView("all"); }}
+            brief={<Brief stamp={`${mail.synced_at}|${mail.inbox}|${deals.map((d) => d.updated_at).sort().pop() || ""}`} onOpen={(id) => openDeal(id)} onDraft={(id) => openDeal(id, true)} onInbox={() => setView("inbox")} onFail={fail} />}
           />
         )}
 
@@ -1072,6 +1301,7 @@ function Desk({ me, onSignedOut, theme, onTheme }: { me: Me; onSignedOut: () => 
         <DealPanel
           key={openId} id={openId} me={me} ids={view === "all" ? shownIds : view === "board" ? boardIds : []} autoDraft={draftFor === openId} mailOn={mail.connected}
           onGo={(id) => openDeal(id)} onClose={() => { setOpenId(null); setDraftFor(null); }} onAuth={onSignedOut}
+          onAsk={(id) => { setAskAbout(id); setView("ask"); setOpenId(null); setDraftFor(null); }}
           onSaved={(d, msg) => { put(d); if (msg) { setUndo(null); setNotice(msg); } }}
         />
       )}
@@ -1158,7 +1388,8 @@ function AutoText({ label, name, value, onSave, wide, type = "text", rows, place
 
 // ---- One deal ----------------------------------------------------------------------
 
-function DealPanel({ id, me, ids, autoDraft, mailOn, onGo, onClose, onSaved, onAuth }: {
+function DealPanel({ id, me, ids, autoDraft, mailOn, onGo, onClose, onSaved, onAuth, onAsk }: {
+  onAsk?: (id: string) => void;
   id: string; me: Me; ids: string[]; autoDraft?: boolean; mailOn?: boolean; onGo: (id: string) => void; onClose: () => void; onSaved: (d: Deal, notice?: string) => void; onAuth: () => void;
 }) {
   const [deal, setDeal] = useState<Deal | null>(null);
@@ -1381,6 +1612,7 @@ function DealPanel({ id, me, ids, autoDraft, mailOn, onGo, onClose, onSaved, onA
             <div className="dd-draft-top">
               <h3>Follow-up email</h3>
               <button type="button" className="dd-btn" onClick={writeDraft} disabled={drafting}>{drafting ? "Writing…" : draft ? "Write another" : "Draft a follow-up"}</button>
+              {onAsk && <button type="button" className="dd-btn" onClick={() => onAsk(id)}>Ask Claude about them</button>}
             </div>
             {!draft && !drafting && <p className="dd-muted dd-small">Claude writes a reply from this deal's details and notes. Nothing is sent: you copy it{mailOn ? ", save it to your Gmail drafts," : ""} or open it in your email.</p>}
             {draft && (
@@ -1410,7 +1642,8 @@ function DealPanel({ id, me, ids, autoDraft, mailOn, onGo, onClose, onSaved, onA
                       <strong>{t.subject || "(no subject)"}</strong>
                       <span className="dd-mail-when dd-muted">{ago(t.last_at)}</span>
                     </div>
-                    {t.snippet && <p className="dd-mail-snippet dd-muted">{t.snippet}</p>}
+                    {t.gist ? <p className="dd-mail-snippet">{t.gist}</p> : t.snippet && <p className="dd-mail-snippet dd-muted">{t.snippet}</p>}
+                    {t.owe && <p className="dd-owe"><em className={t.owe_side === "us" ? "dd-new" : "dd-why"}>{t.owe_side === "us" ? "We owe" : "They owe"}</em> {t.owe}</p>}
                     <p className="dd-small dd-muted">
                       {t.last_from_me ? `${firstName(t.mailbox)} wrote last` : `${t.from_name || t.from_email} wrote last`} · {t.messages} {t.messages === 1 ? "message" : "messages"} · in {t.mailbox === me.email ? "your" : `${firstName(t.mailbox)}'s`} inbox
                       {t.mailbox === me.email && <> · <a className="dd-link" href={gmailLink(t)} target="_blank" rel="noreferrer">Open in Gmail</a></>}

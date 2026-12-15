@@ -51,3 +51,6 @@ attached_assets/
 !.env.example
 .wrangler/
 .dev.vars*
+
+# files Claude saves for you while working; not part of the site
+Claude outputs/
