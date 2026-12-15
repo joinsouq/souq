@@ -672,13 +672,15 @@ function Inbox({ mail, deals, checking, onCheck, onAdd, onChanged, onFail }: {
 
 // ---- Ask: a chat with Claude, one client at a time --------------------------------------
 
-type AskTurn = { role: "user" | "assistant"; content: string; opened?: { id: string; path: string }[]; skipped?: string[]; failed?: boolean };
+type AskTurn = { role: "user" | "assistant"; content: string; opened?: { id: string; path: string }[]; skipped?: string[]; failed?: boolean; skill?: { name: string; label: string } | null };
 type AskSources = {
   drive: { url: string | null; kind: "folder" | "file" | null; problem: string | null; files: { id: string; path: string; readable: boolean }[]; candidates: { id: string; name: string; url: string }[] };
   asana: string | null; emails: number; notes: number;
 };
 const ALL = ""; // the "All clients" conversation
-const STARTERS_ONE = ["Where does this deal stand, and what's next?", "What documents are still missing?", "Summarise their financials from the documents.", "What have we promised them, and what have they promised us?"];
+const STARTERS_ONE = ["Where does this deal stand, and what's next?", "What documents are still missing?", "Run the due diligence checklist on what's on file.", "Underwrite this deal from their documents.", "What have we promised them, and what have they promised us?"];
+// The pipeline in order, so the newest stage sits at the top of the client list.
+const ASK_STAGES: Stage[] = ["new", "intro", "documents", "underwriting", "proposal", "closing"];
 const STARTERS_ALL = ["What needs attention this week?", "Which clients are waiting on us?", "Who has gone quiet?"];
 
 function Ask({ deals, start, onOpenDeal, onLinked, onFail }: {
@@ -719,8 +721,10 @@ function Ask({ deals, start, onOpenDeal, onLinked, onFail }: {
       const sent = next.filter((t) => !t.failed).map((t) => ({ role: t.role, content: t.content }));
       // Files opened earlier in this conversation stay open, so follow-up questions don't lose them.
       const keep = [...new Set(next.flatMap((t) => (t.opened || []).map((f) => f.id)))];
-      const r = await api<{ reply: string; opened: { id: string; path: string }[]; skipped: string[] }>("chat", "POST", { deal_id: id || null, messages: sent, keep });
-      say({ role: "assistant", content: r.reply, opened: r.opened, skipped: r.skipped });
+      // So does one of Souq's skills, once a question has brought it in.
+      const skill = [...next].reverse().find((t) => t.skill)?.skill?.name || null;
+      const r = await api<{ reply: string; opened: { id: string; path: string }[]; skipped: string[]; skill: AskTurn["skill"] }>("chat", "POST", { deal_id: id || null, messages: sent, keep, skill });
+      say({ role: "assistant", content: r.reply, opened: r.opened, skipped: r.skipped, skill: r.skill });
     } catch (e) {
       const err = e as ApiError;
       if (err.status === 401) onFail(e);
@@ -738,13 +742,15 @@ function Ask({ deals, start, onOpenDeal, onLinked, onFail }: {
 
   const match = (d: Deal) => !find.trim() || d.company.toLowerCase().includes(find.trim().toLowerCase());
   const byName = (a: Deal, b: Deal) => a.company.localeCompare(b.company);
-  const open = deals.filter((d) => isOpen(d) && match(d)).sort(byName);
+  // Open clients run in pipeline order with New on top, and the most recently added first within each stage.
+  const newestFirst = (a: Deal, b: Deal) => b.created_at.localeCompare(a.created_at) || byName(a, b);
+  const open = deals.filter((d) => isOpen(d) && match(d)).sort((a, b) => ASK_STAGES.indexOf(a.stage) - ASK_STAGES.indexOf(b.stage) || newestFirst(a, b));
   const live = deals.filter((d) => d.stage === "live" && match(d)).sort(byName);
   const shut = deals.filter((d) => isClosedStage(d.stage) && match(d)).sort(byName);
   const pick = (d: Deal) => (
     <li key={d.id}>
       <button type="button" role="tab" aria-selected={client === d.id} onClick={() => setClient(d.id)}>
-        <strong>{d.company}</strong><span className="dd-muted">{STAGE_LABEL[d.stage]}{talks[d.id]?.length ? " · in progress" : ""}</span>
+        <strong>{d.company}</strong>{(isClosedStage(d.stage) || talks[d.id]?.length) ? <span className="dd-muted">{[isClosedStage(d.stage) && STAGE_LABEL[d.stage], talks[d.id]?.length && "in progress"].filter(Boolean).join(" · ")}</span> : null}
       </button>
     </li>
   );
@@ -758,12 +764,14 @@ function Ask({ deals, start, onOpenDeal, onLinked, onFail }: {
         <input className="dd-input" type="search" placeholder="Find a client" value={find} onChange={(e) => setFind(e.target.value)} aria-label="Find a client" />
         <select className="dd-input dd-ask-select" value={client} onChange={(e) => setClient(e.target.value)} aria-label="Client">
           <option value={ALL}>All clients</option>
-          {[...deals].sort(byName).map((d) => <option key={d.id} value={d.id}>{d.company}</option>)}
+          {[...open, ...live, ...shut].map((d) => <option key={d.id} value={d.id}>{d.company} ({STAGE_LABEL[d.stage]})</option>)}
         </select>
         <ul role="tablist" aria-orientation="vertical">
           <li><button type="button" role="tab" aria-selected={client === ALL} onClick={() => setClient(ALL)}><strong>All clients</strong><span className="dd-muted">Desk records only</span></button></li>
-          {open.length > 0 && <li className="dd-ask-label">Open</li>}
-          {open.map(pick)}
+          {ASK_STAGES.map((stage) => {
+            const here = open.filter((d) => d.stage === stage);
+            return here.length > 0 && [<li key={`label-${stage}`} className="dd-ask-label">{STAGE_LABEL[stage]}</li>, ...here.map(pick)];
+          })}
           {live.length > 0 && <li className="dd-ask-label">Live</li>}
           {live.map(pick)}
           {shut.length > 0 && <li className="dd-ask-label">Parked and rejected</li>}
@@ -776,7 +784,7 @@ function Ask({ deals, start, onOpenDeal, onLinked, onFail }: {
           <div>
             <h1>{deal ? deal.company : "All clients"}</h1>
             <p className="dd-muted dd-small">
-              {deal ? `Claude only looks at ${deal.company} here: their Drive folder, Asana card, emails and desk notes.` : "Across every client, from the desk's records and email notes. Pick a client to bring in their documents."}
+              {deal ? `Claude only looks at ${deal.company} here: their Drive folder, Asana card, emails and desk notes. It brings in Souq's underwriting, due diligence and proposal skills when you ask for that kind of work.` : "Across every client, from the desk's records and email notes. Pick a client to bring in their documents."}
             </p>
           </div>
           {deal && <button type="button" className="dd-btn" onClick={() => onOpenDeal(deal.id)}>Open deal</button>}
@@ -818,6 +826,7 @@ function Ask({ deals, start, onOpenDeal, onLinked, onFail }: {
           {turns.map((t, n) => (
             <div key={n} className={`dd-turn dd-turn-${t.role}${t.failed ? " dd-turn-failed" : ""}`}>
               <p>{t.content}</p>
+              {t.skill && <p className="dd-small dd-muted">Used Souq's {t.skill.label.toLowerCase()} skill</p>}
               {t.opened && t.opened.length > 0 && <p className="dd-small dd-muted">Read: {t.opened.map((f) => f.path).join(", ")}</p>}
               {t.skipped && t.skipped.length > 0 && <p className="dd-small dd-ask-warn">Not read: {t.skipped.join("; ")}</p>}
             </div>

@@ -34,6 +34,8 @@ export async function loadSkill(name: string): Promise<string | null> {
     for (const f of await listFolder(id)) {
       if (f.mimeType === FOLDER) { if (depth < 4) await walk(f.id, `${prefix}${f.name}/`, depth + 1); continue; }
       if (f.name.startsWith(".")) continue;
+      // A skill is its written files. PDFs and images bundled as examples can't be read as text, so they're left out.
+      if (/^(application\/pdf|image\/|application\/octet-stream|application\/zip)/.test(f.mimeType) || /\.(pdf|png|jpe?g|gif|zip|docx|xlsx)$/i.test(f.name)) continue;
       files.push({ path: prefix + f.name, text: (await downloadFile(f)).toString("utf8") });
     }
   };

@@ -33,8 +33,8 @@ import { bindEnv } from "../../_lib/env.js";
 import { adminList, isAdmin, verifyGoogleToken, newSession, readSession, cookieFrom, sessionCookie } from "../../_lib/adminAuth.js";
 import { listDeals, getDeal, createDeal, updateDeal, addNote, logEvent, syncCard, cleanInput, draftPrompt, parseDraft, DealError, type Db } from "../../_lib/deals.js";
 import { moveTo, setWaitingOn, sectionForStage, listPipelineCards, askClaude, askClaudeChat, getTask, taskComments, listTree, fileMeta, searchFolders } from "../../_lib/services.js";
-import { filesToBlocks, type Block } from "../../_lib/underwrite.js";
-import { ChatError, cleanMessages, driveRef, readable, folderGuess, pickPrompt, parsePick, filesToOpen, clientPack, allClientsPack, chatSystem, type DocFile } from "../../_lib/chat.js";
+import { filesToBlocks, loadSkill, type Block } from "../../_lib/underwrite.js";
+import { ChatError, cleanMessages, driveRef, readable, folderGuess, pickPrompt, parsePick, parseSkill, isSkill, withSkill, SKILLS, filesToOpen, clientPack, allClientsPack, chatSystem, type DocFile, type SkillName } from "../../_lib/chat.js";
 import {
   MailError, type MailConfig, authUrl, signState, readState, exchangeCode, accessToken, profileEmail, revoke, unseal,
   getMailbox, listMailboxes, saveMailbox, deleteMailbox, listInbox, listDealThreads, inboxCount, linkThread, ignoreThread, saveGuess,
@@ -195,6 +195,8 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
       let system: string;
       let opened: DocFile[] = [];
       let skipped: string[] = [];
+      // A skill chosen earlier in this conversation stays in use for the follow-ups.
+      let skill: SkillName | null = isSkill(body.skill) ? body.skill : null;
 
       if (!dealId) {
         const threads = await listRecentDealThreads(db).catch(() => []);
@@ -209,33 +211,38 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
             ? Promise.all([getTask(deal.asana_gid), taskComments(deal.asana_gid)]).then(([t, comments]) => ({ notes: String(t?.notes || ""), comments })).catch((e) => { console.error("chat: asana failed", e); return null; })
             : Promise.resolve(null),
         ]);
-        // Which files to open: all of them when there are only a few, otherwise the ones Claude says this question needs.
+        // A quick first pass decides two things for this question: which files to open (all of them when there are
+        // only a few) and whether it is work one of Souq's own skills covers (underwriting and due diligence, proposals).
         const canOpen = files.filter(readable);
-        let picked = canOpen;
-        if (canOpen.length > 4) {
-          const p = pickPrompt(deal.company, question, canOpen, Array.isArray(body.keep) ? body.keep.map(String) : []);
-          picked = parsePick((await askClaude(p.system, p.user).catch(() => null)) || "", canOpen);
-        }
+        const p = pickPrompt(deal.company, question, canOpen, Array.isArray(body.keep) ? body.keep.map(String) : [], skill);
+        const choice = (await askClaude(p.system, p.user).catch(() => null)) || "";
+        const picked = canOpen.length > 4 ? parsePick(choice, canOpen) : canOpen;
+        skill = parseSkill(choice) || skill;
         opened = filesToOpen(files, picked, body.keep);
         const read = await filesToBlocks(opened, "", { binary: 14 * 1024 * 1024, text: 300_000 });
         skipped = read.skipped;
         opened = opened.filter((f) => !skipped.some((s) => s.startsWith(f.name)));
         lead.push({ type: "text", text: clientPack(deal, events, emails, asana, files, today) }, ...read.blocks);
         system = chatSystem(me, deal.company, opened.map((f) => f.path), skipped);
+        if (skill) {
+          const text = await loadSkill(skill).catch((e) => { console.error("chat: skill load failed", skill, e); return null; });
+          if (text) system = withSkill(system, skill, text);
+          else skill = null; // not in the "_Souq skills" folder: answer without it rather than pretend
+        }
       }
 
       // The material rides along with the first question, so follow-ups in the same conversation keep it in view.
       const turns = messages.map((m, n) => ({ role: m.role, content: n === 0 ? [...lead, { type: "text", text: m.content }] : m.content }));
       let reply: string | null;
       try {
-        reply = await askClaudeChat(system, turns);
+        reply = await askClaudeChat(system, turns, skill ? 8000 : 3000);
       } catch (e) {
         console.error("chat failed", dealId, e);
         const big = /413|too large|too long|exceed/i.test(String(e));
         return json(502, { error: big ? "Those files are too big to read in one go. Ask about one document at a time." : "Claude couldn't answer just now. Try again in a minute." });
       }
       if (!reply) return json(503, { error: "Claude isn't connected on this site, so Ask is off." });
-      return json(200, { reply, opened: opened.map((f) => ({ id: f.id, path: f.path })), skipped });
+      return json(200, { reply, opened: opened.map((f) => ({ id: f.id, path: f.path })), skipped, skill: skill ? { name: skill, label: SKILLS[skill].label } : null });
     }
 
     // The brief and ticking an item off work for the whole team, whether or not your own Gmail is connected.
