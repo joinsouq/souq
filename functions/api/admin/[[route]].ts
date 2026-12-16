@@ -32,7 +32,9 @@
 import { bindEnv } from "../../_lib/env.js";
 import { adminList, isAdmin, verifyGoogleToken, newSession, readSession, cookieFrom, sessionCookie } from "../../_lib/adminAuth.js";
 import { listDeals, getDeal, createDeal, updateDeal, addNote, logEvent, syncCard, cleanInput, draftPrompt, parseDraft, DealError, type Db } from "../../_lib/deals.js";
-import { moveTo, setWaitingOn, sectionForStage, listPipelineCards, askClaude, askClaudeChat, getTask, taskComments, listTree, fileMeta, searchFolders } from "../../_lib/services.js";
+import { listPipelineCards, askClaude, askClaudeChat, getTask, taskComments, saveDoc } from "../../_lib/services.js";
+import { mirrorToAsana, sendDocsRequest, checkMail, checkCalls, callsOn, addCallNotes, filesFor, folderCandidates, suggestFor } from "../../_lib/deskwork.js";
+import { listOpenFollowups, listDealFollowups, doneFollowup } from "../../_lib/calls.js";
 import { filesToBlocks, loadSkill, type Block } from "../../_lib/underwrite.js";
 import { ChatError, cleanMessages, driveRef, readable, folderGuess, pickPrompt, parsePick, parseSkill, isSkill, withSkill, SKILLS, filesToOpen, clientPack, allClientsPack, chatSystem, type DocFile, type SkillName } from "../../_lib/chat.js";
 import {
@@ -102,7 +104,7 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
     if (head === "me" && method === "GET") {
       if (missing.length) return json(503, { error: "The Deal Desk isn't set up yet.", missing });
       if (!me) return json(401, { clientId: env.GOOGLE_CLIENT_ID });
-      return json(200, { email: me, team, mail: await mailStatus(env.DB, me, Boolean(mail)) });
+      return json(200, { email: me, team, mail: await mailStatus(env.DB, me, Boolean(mail)), calls: callsOn() });
     }
     if (head === "session" && method === "POST") {
       if (missing.length) return json(503, { error: "The Deal Desk isn't set up yet.", missing });
@@ -126,14 +128,40 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
       if (method === "POST") return json(201, { deal: await createDeal(db, cleanInput(body, team), me) });
     }
     if (head === "deals" && id && !tail) {
-      if (method === "GET") return json(200, { ...(await getDeal(db, id)), threads: await dealThreads(db, id, me) });
+      if (method === "GET") return json(200, { ...(await getDeal(db, id)), threads: await dealThreads(db, id, me), followups: await listDealFollowups(db, id) });
       if (method === "PATCH") {
         const { deal, changed } = await updateDeal(db, id, cleanInput(body, team), me);
-        const asana = await mirrorToAsana(db, deal, changed, Boolean(env.ASANA_TOKEN));
-        return json(200, { ...(await getDeal(db, id)), threads: await dealThreads(db, id, me), asana });
+        // Into "Documents requested": the founder is emailed their upload link, once. The desk sends it itself when it
+        // can, and marks the Asana card before the card moves so the card's own trigger doesn't send a second one.
+        const docs = changed.includes("stage") && deal.stage === "documents" ? await sendDocsRequest(db, deal, me) : null;
+        const asana = await mirrorToAsana(db, deal, changed);
+        return json(200, { ...(await getDeal(db, id)), threads: await dealThreads(db, id, me), followups: await listDealFollowups(db, id), asana, docs });
       }
     }
     if (head === "deals" && id && tail === "notes" && method === "POST") return json(201, { events: await addNote(db, id, body.text, me) });
+
+    // Fill in the blanks: what this deal is missing, Claude's suggestions, and candidate Drive folders. Saves nothing.
+    if (head === "deals" && id && tail === "suggest" && method === "POST") return json(200, await suggestFor(db, id, team));
+
+    // Call notes pasted onto a deal: the follow-ups are filed and the notes kept as a note.
+    if (head === "deals" && id && tail === "call" && method === "POST") {
+      const r = await addCallNotes(db, id, body.text, me, team);
+      if (r.error) return json(r.error.startsWith("Paste") ? 400 : 502, { error: r.error });
+      return json(201, { ...r, ...(await getDeal(db, id)), followups: await listDealFollowups(db, id) });
+    }
+    // A follow-up from a call is done (or, with { done: false }, put back). Either person can tick it.
+    if (head === "followups" && id && tail === "done" && method === "POST") {
+      const row = await doneFollowup(db, Number(id), me, body.done !== false);
+      if (!row) return json(404, { error: "That follow-up isn't there any more." });
+      if (body.done !== false) await logEvent(db, row.deal_id, me, `Done: ${row.text}`).catch(() => {});
+      return json(200, { ok: true, followups: await listDealFollowups(db, row.deal_id) });
+    }
+    // New calls from Granola, read now instead of waiting for the hourly check.
+    if (head === "calls" && id === "sync" && method === "POST") {
+      if (!callsOn()) return json(200, { on: false });
+      try { return json(200, { on: true, ...(await checkCalls(db, team)) }); }
+      catch (e) { console.error("calls check failed", e); return json(200, { on: true, error: e instanceof Error ? e.message : "Granola couldn't be reached." }); }
+    }
 
     if (head === "deals" && id && tail === "draft" && method === "POST") {
       const { deal, events } = await getDeal(db, id);
@@ -163,25 +191,32 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
       const dealId = body.deal_id ? String(body.deal_id) : null;
       const today = new Date().toLocaleDateString("en-CA", { timeZone: "America/New_York" });
 
-      // The client's files come from their own Drive link and nowhere else. This list is the only thing Claude can open.
-      const filesFor = async (driveUrl: string | null): Promise<{ files: DocFile[]; problem: string | null }> => {
-        const ref = driveRef(driveUrl);
-        if (!ref) return { files: [], problem: driveUrl ? "The Drive link on this deal isn't a folder or a document." : null };
-        try {
-          if (ref.kind === "folder") return { files: await listTree(ref.id), problem: null };
-          const one = await fileMeta(ref.id);
-          return one ? { files: [{ ...one, path: one.name }], problem: null } : { files: [], problem: "The desk can't open the document linked on this deal. Share it with the Souq Clients drive, or link the client's folder instead." };
-        } catch (e) {
-          console.error("chat: drive listing failed", dealId, e);
-          return { files: [], problem: "The desk couldn't open this client's Drive folder. It may sit outside the Souq Clients drive." };
+      // The client's files come from their own Drive link and nowhere else (filesFor). That list is the only thing Claude can open.
+
+      // Keep an answer: as a note on the deal, or as a Google Doc in the client's Drive folder.
+      if (id === "save") {
+        const { deal } = await getDeal(db, String(dealId || ""));
+        const text = String(body.text ?? "").trim();
+        if (!text) return json(400, { error: "There's nothing to save." });
+        const title = String(body.title ?? "").replace(/\s+/g, " ").trim().slice(0, 70) || "Answer";
+        if (body.to === "drive") {
+          const ref = driveRef(deal.drive_url);
+          if (ref?.kind !== "folder") return json(400, { error: "Link this client's Drive folder on the deal first, then it can be saved there." });
+          let url: string;
+          try { url = await saveDoc(`Ask Claude: ${title} (${today})`, `${title}\n${deal.company}, ${today}. Written by Claude in the Deal Desk for ${me}. A first pass for the team, not a decision.\n\n${text}`.slice(0, 200_000), ref.id); }
+          catch (e) { console.error("ask save to drive failed", deal.id, e); return json(502, { error: "Couldn't save to their Drive folder. It may sit outside the Souq Clients drive." }); }
+          await logEvent(db, deal.id, me, `Saved an Ask answer to their Drive folder: "${title}"`).catch(() => {});
+          return json(201, { ok: true, url });
         }
-      };
+        await addNote(db, deal.id, `From Ask (${title}):\n\n${text}`.slice(0, 4000), me);
+        return json(201, { ok: true, cut: text.length + title.length + 16 > 4000 });
+      }
 
       if (id === "sources") {
         const { deal, events } = await getDeal(db, String(dealId || ""));
-        const { files, problem } = await filesFor(deal.drive_url);
-        // No folder linked yet: offer the ones in the shared drive that carry the company's name.
-        const candidates = !driveRef(deal.drive_url) ? await searchFolders(folderGuess(deal.company)).catch(() => []) : [];
+        const { files, problem } = await filesFor(deal.drive_url, deal.id);
+        // No folder linked yet: offer the one its linked document sits in, and ones in the shared drive that carry the company's name.
+        const candidates = await folderCandidates(deal);
         return json(200, {
           drive: { url: deal.drive_url, kind: driveRef(deal.drive_url)?.kind || null, problem, files: files.map((f) => ({ id: f.id, path: f.path, readable: readable(f) })), candidates },
           asana: deal.asana_url, emails: (await listDealThreads(db, deal.id).catch(() => [])).length, notes: events.filter((e) => e.kind === "note").length,
@@ -205,7 +240,7 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
       } else {
         const { deal, events } = await getDeal(db, dealId);
         const [{ files }, emails, asana] = await Promise.all([
-          filesFor(deal.drive_url),
+          filesFor(deal.drive_url, deal.id),
           listDealThreads(db, deal.id).catch(() => []),
           deal.asana_gid && env.ASANA_TOKEN
             ? Promise.all([getTask(deal.asana_gid), taskComments(deal.asana_gid)]).then(([t, comments]) => ({ notes: String(t?.notes || ""), comments })).catch((e) => { console.error("chat: asana failed", e); return null; })
@@ -248,7 +283,7 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
     // The brief and ticking an item off work for the whole team, whether or not your own Gmail is connected.
     if (head === "brief" && method === "GET") {
       const inbox = (await getMailbox(db, me)) ? await listInbox(db, me) : [];
-      return json(200, { items: buildBrief(await listDeals(db), await listRecentDealThreads(db), inbox, me) });
+      return json(200, { items: buildBrief(await listDeals(db), await listRecentDealThreads(db), inbox, me, Date.now(), await listOpenFollowups(db).catch(() => [])) });
     }
     if (head === "threads" && id && tail === "done" && method === "POST") {
       // A linked email is shared with the team, so either person can tick its outstanding item off.
@@ -275,53 +310,7 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
 
       try {
         if (head === "gmail" && id === "sync" && method === "POST") {
-          const deals = await listDeals(db);
-          const r = await syncMailbox(db, fetch, mail, box, deals, teamDomains);
-          // New mail on a linked thread hands the move over, on the desk and (while it's in use) on the Asana card.
-          let moved = 0;
-          for (const m of r.moves) {
-            const deal = deals.find((d) => d.id === m.dealId);
-            if (!deal || deal.stage === "passed" || deal.stage === "rejected" || deal.stage === "live") continue;
-            await logEvent(db, deal.id, "Email", m.text);
-            if (deal.ball === m.ball) continue;
-            const { deal: after, changed } = await updateDeal(db, deal.id, { ball: m.ball }, "Email");
-            deal.ball = m.ball;
-            await mirrorToAsana(db, after, changed, Boolean(env.ASANA_TOKEN));
-            moved++;
-          }
-          // A deal matched by its company's name had no contact on file: the sender becomes it.
-          for (const l of r.learned) {
-            const deal = deals.find((d) => d.id === l.dealId);
-            if (!deal || deal.contact_email) continue;
-            await updateDeal(db, deal.id, { contact_email: l.email, ...(deal.contact_name || !l.name ? {} : { contact_name: l.name }) }, "Email");
-            deal.contact_email = l.email;
-          }
-          // Claude reads the text of this person's recent emails. Two jobs, a few threads per call so no answer is cut short:
-          //  - what's waiting in the Inbox: a new deal, about a company on the desk, or neither, and does it need a reply;
-          //  - what's on a deal and has changed: where it stands, and the one thing still outstanding.
-          // The text is held for this request only. What's stored is Claude's one-line answers.
-          const owner = firstNameOf(me);
-          const onDesk = deals.filter((d) => d.stage !== "passed" && d.stage !== "rejected");
-          const todo = await unjudged(db, me, 10);
-          const toRead = await dealThreadsToRead(db, me, 8);
-          const missing = [...todo, ...toRead].map((t) => t.thread_id).filter((t) => !r.texts.has(t)).slice(0, 10);
-          const texts = new Map([...r.texts, ...(await fetchTexts(fetch, r.token, me, missing))]);
-          const chunks = <T,>(list: T[], n: number) => Array.from({ length: Math.ceil(list.length / n) }, (_, k) => list.slice(k * n, k * n + n));
-          const ask = (p: { system: string; user: string }) => askClaude(p.system, p.user).catch((e) => { console.error("email read failed", e); return null; });
-          let read = 0;
-          await Promise.all([
-            ...chunks(todo, 5).map(async (batch) => {
-              const answer = await ask(guessPrompt(batch.map((t) => ({ ...t, text: texts.get(t.thread_id) })), onDesk, owner));
-              for (const [n, g] of parseGuesses(answer || "", batch.length, onDesk.map((d) => d.id)).entries()) if (g) { await saveGuess(db, me, batch[n].thread_id, g); read++; }
-            }),
-            ...chunks(toRead, 4).map(async (batch) => {
-              const answer = await ask(readPrompt(batch.map((t) => ({ ...t, text: texts.get(t.thread_id), company: deals.find((d) => d.id === t.deal_id)?.company || "" })), owner));
-              for (const [n, g] of parseReadings(answer || "", batch.length).entries()) if (g) { await saveReading(db, me, batch[n], g); read++; }
-            }),
-          ]);
-          // More to do when Gmail had more than one round's worth, or Claude got through a full round and may have more waiting.
-          const more = r.more || (read > 0 && (todo.length === 10 || toRead.length === 8));
-          return json(200, { queued: r.queued.length, linked: r.linked, moved, read, more, mail: await mailStatus(db, me, true) });
+          return json(200, { ...(await checkMail(db, mail, box, me, teamDomains)), mail: await mailStatus(db, me, true) });
         }
         if (head === "gmail" && id === "draft" && method === "POST") {
           const { deal } = await getDeal(db, String(body.deal_id || ""));
@@ -393,19 +382,6 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
  * card is made on the card too, so the founder's progress page stays right.
  * A failure is written to the deal's history; the desk change still stands.
  */
-async function mirrorToAsana(db: Db, deal: { id: string; asana_gid: string | null; stage: Parameters<typeof sectionForStage>[0]; ball: string }, changed: string[], connected: boolean) {
-  if (!deal.asana_gid || !connected || !(changed.includes("stage") || changed.includes("ball"))) return "skipped";
-  try {
-    if (changed.includes("stage")) await moveTo(deal.asana_gid, await sectionForStage(deal.stage));
-    if (changed.includes("ball")) await setWaitingOn(deal.asana_gid, deal.ball === "them" ? "Founder" : "Souq");
-    return "updated";
-  } catch (e) {
-    console.error("asana mirror failed", deal.id, e);
-    await logEvent(db, deal.id, "Deal Desk", "Couldn't update the Asana card. Move it by hand.").catch(() => {});
-    return "failed";
-  }
-}
-
 // ---- Email helpers -------------------------------------------------------------
 
 type ThreadOut = {

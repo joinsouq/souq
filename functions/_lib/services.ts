@@ -183,8 +183,8 @@ export async function listFolder(folderId: string): Promise<DriveFile[]> {
 }
 
 /** One file's name and type, for a Drive link that points at a single document. */
-export async function fileMeta(id: string): Promise<DriveFile | null> {
-  try { return (await (await drive(`/files/${id}?fields=id,name,mimeType,size`)).json()) as DriveFile; } catch { return null; }
+export async function fileMeta(id: string, fields = "id,name,mimeType,size"): Promise<DriveFile | null> {
+  try { return (await (await drive(`/files/${id}?fields=${fields}`)).json()) as DriveFile; } catch { return null; }
 }
 
 /** A folder's files, with the ones in its subfolders, each with its path ("Documents/Bank statement.pdf"). */

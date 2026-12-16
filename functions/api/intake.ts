@@ -14,7 +14,7 @@ import {
 import { confirmationFor, sendEmail } from "../_lib/email.js";
 import { bindEnv } from "../_lib/env.js";
 import { enqueue, updateNotes } from "../_lib/jobs.js";
-import { syncCard, type Db } from "../_lib/deals.js";
+import { syncCard, parseAmount, type Db } from "../_lib/deals.js";
 import { checkOfficeHours, BOOKING_URL } from "../_lib/officeHours.js";
 
 const BREAK = "\u0000break";
@@ -143,10 +143,21 @@ export const onRequest: PagesFunction<Record<string, string>> = async ({ request
   // card is still in Asana, and "Pull from Asana" on the desk picks it up.
   const deskDb = (env as unknown as { DB?: Db }).DB;
   if (deskDb) {
+    // The desk gets the application's own details directly (who to contact, what they want, how much, and their
+    // Drive folder), so the deal is complete from the start and nobody has to open Asana to find them.
+    const wants = [pick("model"), pick("services"), pick("interest"), pick("ask")].find(Boolean) || "";
     await syncCard(deskDb, {
       gid: task.gid, name: title, notes: notes(), url: task.url, path: form.id, waitingOn: "Souq",
       sectionGid: officeHours?.qualified ? SECTIONS.introCall : SECTIONS.new,
-    }, "Website").catch((e) => console.error("deal desk add failed", e));
+    }, "Website", {
+      extra: {
+        contact_name: person || null,
+        contact_email: /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(String(answers.email || "").trim()) ? String(answers.email).trim().toLowerCase() : null,
+        ask: wants.replace(/\s+/g, " ").slice(0, 300) || null,
+        amount: form.id === "funding" ? parseAmount(answers.amount) ?? null : null,
+        drive_url: folderId ? folderUrl(folderId) : null,
+      },
+    }).catch((e) => console.error("deal desk add failed", e));
   }
 
   // 3PL: the 3PL lead gets the brand's Drive folder (intake, cover sheet, and their uploads).

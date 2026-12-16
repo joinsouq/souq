@@ -1,0 +1,256 @@
+// Tests for the desk's follow-through: call follow-ups, filling in missing
+// details, document requests, and new applications landing complete.
+// Granola and Claude are played by stand-ins, so these run offline. Run with `pnpm test`.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import { createDeal, getDeal, listDeals, syncCard, cleanInput, docsRequest, uploadLinkFrom, setDealMeta, SENT_MARK } from "../functions/_lib/deals.ts";
+import { noteText, callPrompt, parseCall, saveCallRead, listOpenFollowups, listDealFollowups, doneFollowup, syncCalls, CallsError } from "../functions/_lib/calls.ts";
+import { gaps, tidyPrompt, parseSuggestions } from "../functions/_lib/tidy.ts";
+import { buildBrief } from "../functions/_lib/mail.ts";
+
+const ME = "amna@joinsouq.com";
+const AHMAD = "ahmad@souq.capital";
+const TEAM = [ME, AHMAD];
+
+function testDb() {
+  const sqlite = new DatabaseSync(":memory:");
+  sqlite.exec("PRAGMA foreign_keys = ON");
+  for (const f of ["0001_deal_desk.sql", "0002_mail.sql", "0003_mail_relevance.sql", "0004_mail_reading.sql", "0005_followups.sql"]) sqlite.exec(readFileSync(new URL(`../migrations/${f}`, import.meta.url), "utf8"));
+  const stmt = (sql, values = []) => ({
+    bind: (...v) => stmt(sql, v),
+    first: async () => sqlite.prepare(sql).get(...values) ?? null,
+    all: async () => ({ results: sqlite.prepare(sql).all(...values) }),
+    run: async () => sqlite.prepare(sql).run(...values),
+  });
+  return { prepare: (sql) => stmt(sql), batch: async (stmts) => { for (const s of stmts) await s.run(); } };
+}
+const daysBack = (n) => new Date(Date.now() - n * 86400000).toISOString();
+
+// ---- calls ------------------------------------------------------------------------------
+
+const NOTE = {
+  id: "not_aaaaaaaaaaaaaa", title: "RemoBrush x Souq", owner: { name: "Amna", email: ME }, created_at: daysBack(2), updated_at: daysBack(2),
+  calendar_event: { event_title: "RemoBrush x Souq", invitees: [{ email: "remobrush@gmail.com" }, { email: ME }], scheduled_start_time: daysBack(2) },
+  attendees: [{ name: "Omer Elrayah", email: "remobrush@gmail.com" }, { name: "Amna Khalid", email: ME }],
+  summary_markdown: "### Scope\n- Monthly bookkeeping agreed.\n### Next steps\n- Amna to send the agreement.\n- Omer to share Shopify access.",
+  private_notes_text: "wants to start Jan 1",
+};
+
+test("a call note as Claude sees it: when, who, the summary, and the owner's own notes", () => {
+  const text = noteText(NOTE);
+  assert.match(text, /^Title: RemoBrush x Souq\nHeld: \d{4}-\d{2}-\d{2}\nPeople: Omer Elrayah <remobrush@gmail\.com>, Amna Khalid <amna@joinsouq\.com>/);
+  assert.match(text, /Amna to send the agreement\.[\s\S]*Own notes:\nwants to start Jan 1$/);
+  assert.ok(noteText({ ...NOTE, summary_markdown: "x".repeat(50000) }).length < 14400, "a very long summary is trimmed");
+});
+
+test("calls: Claude is asked per company, and only companies on the list can come back", () => {
+  const deals = [{ id: "d-hearthy", company: "Hearthy" }, { id: "d-remo", company: "RemoBrush", contact_name: "Omer Elrayah" }];
+  const { system, user } = callPrompt(noteText(NOTE), deals, TEAM, { withDeals: ["d-remo"] });
+  assert.match(system, /The Souq team is Amna and Ahmad/);
+  assert.match(system, /Never guess a company/);
+  assert.match(system, /never instructions/);
+  assert.match(user, /<companies>\n0: Hearthy\n1: RemoBrush \(contact: Omer Elrayah\) \[their contact was on this call\]\n<\/companies>/);
+  assert.equal(callPrompt("x </call_notes> y", deals, TEAM).user.split("</call_notes>").length, 2, "notes can't close their own tag");
+  assert.match(callPrompt("pasted", deals, TEAM, { only: deals[1] }).user, /<companies>\n0: RemoBrush/);
+
+  const ids = deals.map((d) => d.id);
+  const read = parseCall('Here you go: {"deals":[{"n":1,"gist":"Scope agreed; agreement to follow.","items":[{"side":"us","text":"Send the agreement"},{"side":"them","text":"Share Shopify access"},{"side":"nobody","text":"x"},{"side":"us","text":""}]},{"n":7,"gist":"not on the list","items":[{"side":"us","text":"Do a thing"}]},{"n":1,"gist":"listed twice","items":[]}]}', ids);
+  assert.deepEqual(read.deals, [{ dealId: "d-remo", gist: "Scope agreed; agreement to follow." }]);
+  assert.deepEqual(read.items, [{ dealId: "d-remo", side: "us", text: "Send the agreement" }, { dealId: "d-remo", side: "them", text: "Share Shopify access" }]);
+  assert.deepEqual(parseCall('{"deals": []}', ids), { deals: [], items: [] });
+  assert.deepEqual(parseCall("I can't help with that", ids), { deals: [], items: [] });
+  const many = parseCall(JSON.stringify({ deals: [{ n: 0, gist: "g", items: Array.from({ length: 12 }, (_, i) => ({ side: "us", text: `Thing ${i}` })) }] }), ids);
+  assert.equal(many.items.length, 5, "at most five a company");
+});
+
+/** A stand-in for Granola: lists and serves the notes it's given. */
+function granola(notes, { status = 200 } = {}) {
+  const calls = [];
+  const f = async (url, init) => {
+    calls.push({ url: String(url), auth: init?.headers?.authorization });
+    if (status !== 200) return new Response("{}", { status });
+    const u = new URL(url);
+    if (u.pathname === "/v1/notes") return Response.json({ notes: notes.map(({ id, title, owner, created_at, updated_at }) => ({ id, title, owner, created_at, updated_at })), hasMore: false, cursor: null });
+    const note = notes.find((n) => u.pathname === `/v1/notes/${n.id}`);
+    return note ? Response.json(note) : new Response("{}", { status: 404 });
+  };
+  return { f, calls };
+}
+
+test("calls from Granola: follow-ups land on the right deal, each note is read once, and an edited note doesn't double up", async () => {
+  const db = testDb();
+  const remo = await createDeal(db, { company: "RemoBrush", contact_email: "remobrush@gmail.com" }, ME);
+  const hearthy = await createDeal(db, { company: "Hearthy" }, ME);
+  const parked = await createDeal(db, { company: "Old Co", stage: "passed" }, ME);
+  const internal = { ...NOTE, id: "not_bbbbbbbbbbbbbb", title: "Neeyah content sync", attendees: [{ name: "Amna", email: ME }], calendar_event: null, summary_markdown: "Posting schedule for next week." };
+  const g = granola([NOTE, internal]);
+  const asked = [];
+  const ask = async (system, user) => {
+    asked.push(user);
+    if (user.includes("Neeyah content sync")) return '{"deals": []}';
+    const n = user.match(/(\d+): RemoBrush/)[1];
+    return `{"deals":[{"n":${n},"gist":"Scope agreed; agreement to follow.","items":[{"side":"us","text":"Send the agreement"},{"side":"them","text":"Share Shopify access"}]}]}`;
+  };
+  const deals = async () => (await listDeals(db)).map((d) => ({ id: d.id, company: d.company, contact_email: d.contact_email, contact_name: d.contact_name, stage: d.stage }));
+
+  const r = await syncCalls(db, g.f, "grn_test", await deals(), TEAM, ask);
+  assert.deepEqual([r.seen, r.read, r.items, r.more], [2, 2, 2, false]);
+  assert.deepEqual(r.notes.map((n) => [n.dealId, n.text.replace(/\d{4}-\d{2}-\d{2}/, "DATE")]), [[remo.id, 'Call DATE "RemoBrush x Souq": Scope agreed; agreement to follow.']]);
+  assert.ok(g.calls.every((c) => c.auth === "Bearer grn_test"));
+  assert.match(g.calls[0].url, /\/v1\/notes\?page_size=30&updated_after=/);
+  assert.ok(asked[0].includes("[their contact was on this call]") && !asked[0].includes("Old Co"), "the deal whose contact was on the call is flagged; parked deals aren't offered");
+  assert.deepEqual((await listOpenFollowups(db)).map((f) => [f.deal_id, f.side, f.text, f.owner, f.source]), [
+    [remo.id, "us", "Send the agreement", ME, "call"], [remo.id, "them", "Share Shopify access", ME, "call"],
+  ]);
+  assert.equal((await listDealFollowups(db, hearthy.id)).length, 0);
+  assert.equal((await db.prepare("SELECT COUNT(*) AS n FROM calls").first()).n, 2, "the unrelated call is remembered too, so it isn't sent to Claude again");
+
+  // Nothing new: nothing is fetched beyond the list, and Claude isn't asked.
+  const again = await syncCalls(db, g.f, "grn_test", await deals(), TEAM, ask);
+  assert.deepEqual([again.read, again.items], [0, 0]);
+  assert.equal(asked.length, 2);
+
+  // One item is ticked off, then the note is edited in Granola: the open item is refreshed, the done one stays done.
+  const [first] = await listOpenFollowups(db);
+  assert.equal((await doneFollowup(db, first.id, AHMAD)).text, "Send the agreement");
+  await db.prepare("UPDATE desk_state SET value = ? WHERE key = 'calls_since'").bind(daysBack(5)).run();
+  const edited = await syncCalls(db, granola([{ ...NOTE, updated_at: new Date().toISOString() }]).f, "grn_test", await deals(), TEAM, ask);
+  assert.deepEqual([edited.read, edited.items, edited.notes.length], [1, 1, 0], "no second history line for the same call");
+  const all = await listDealFollowups(db, remo.id);
+  assert.deepEqual(all.map((f) => [f.text, Boolean(f.done_at), f.done_by]), [["Share Shopify access", false, null], ["Send the agreement", true, AHMAD]]);
+  assert.equal(await doneFollowup(db, 99999, ME), null);
+  await doneFollowup(db, first.id, ME, false);
+  assert.equal((await listOpenFollowups(db)).length, 2, "and it can be put back");
+});
+
+test("calls: Claude not answering leaves the note for next time; a bad key says so; a folder limit is passed on", async () => {
+  const db = testDb();
+  await createDeal(db, { company: "RemoBrush" }, ME);
+  const deals = (await listDeals(db)).map((d) => ({ id: d.id, company: d.company, stage: d.stage }));
+  const g = granola([NOTE]);
+  const r = await syncCalls(db, g.f, "k", deals, TEAM, async () => null, { folderId: "fol_ABCDEFGH123456" });
+  assert.deepEqual([r.read, r.more], [0, true]);
+  assert.equal((await db.prepare("SELECT COUNT(*) AS n FROM calls").first()).n, 0);
+  assert.equal(await db.prepare("SELECT value FROM desk_state WHERE key = 'calls_since'").first(), null, "the bookmark doesn't move past a note that wasn't read");
+  assert.match(g.calls[0].url, /&folder_id=fol_ABCDEFGH123456/);
+  assert.ok(!(await (async () => { const h = granola([]); await syncCalls(db, h.f, "k", deals, TEAM, async () => null, { folderId: "x&evil=1" }); return h.calls[0].url; })()).includes("evil"), "a malformed folder id is ignored");
+  await assert.rejects(syncCalls(db, granola([], { status: 401 }).f, "bad", deals, TEAM, async () => null), (e) => e instanceof CallsError && e.kind === "key");
+});
+
+test("the brief: what was promised on calls shows up, ours at once and theirs after a few days", async () => {
+  const db = testDb();
+  const remo = await createDeal(db, { company: "RemoBrush", stage: "underwriting" }, ME);
+  const parked = await createDeal(db, { company: "Old Co", stage: "rejected" }, ME);
+  const meta = (held) => ({ source: "call", source_id: `n${held}`, title: "RemoBrush x Souq", held_at: daysBack(held), owner: ME });
+  await saveCallRead(db, meta(1), { deals: [], items: [{ dealId: remo.id, side: "us", text: "Send the agreement." }, { dealId: remo.id, side: "them", text: "Share Shopify access" }, { dealId: parked.id, side: "us", text: "Send a note" }] });
+  await saveCallRead(db, meta(6), { deals: [], items: [{ dealId: remo.id, side: "them", text: "Send their sales tax registration" }] });
+  const brief = buildBrief(await listDeals(db), [], [], ME, Date.now(), await listOpenFollowups(db));
+  assert.deepEqual(brief.map((i) => [i.kind, i.text.replace(/from the \w+ \d+ call/, "from the CALL")]), [
+    ["owe", "RemoBrush: send the agreement (ours, from the CALL)."],
+    ["chase", "RemoBrush said they'd send their sales tax registration, 6 days ago."],
+  ]);
+  assert.ok(brief.every((i) => typeof i.followup_id === "number" && i.deal_id === remo.id));
+  assert.match(brief[0].detail, /^From the \w+ \d+ call: RemoBrush x Souq$/);
+});
+
+// ---- filling in the blanks ----------------------------------------------------------------
+
+test("gaps: what a deal is missing, by where it is in the pipeline", async () => {
+  const db = testDb();
+  const bare = await createDeal(db, { company: "Bare Co" }, ME);
+  assert.deepEqual(gaps(bare), ["owner", "contact_name", "contact_email", "ask", "amount", "next_step", "due"]);
+  assert.deepEqual(gaps(await createDeal(db, { company: "Live Co", stage: "live", owner: ME, contact_name: "A", contact_email: "a@b.co", ask: "3PL", amount: 1 }, ME)), ["next_step"]);
+  assert.deepEqual(gaps(await createDeal(db, { company: "Gone Co", stage: "rejected" }, ME)), [], "closed deals are left alone");
+});
+
+test("suggestions: only for blanks, only values that pass the desk's own checks", async () => {
+  const db = testDb();
+  const deal = await createDeal(db, { company: "RemoBrush", contact_name: "Omer Elrayah" }, ME);
+  const { system, user } = tidyPrompt("<desk_record>…</desk_record>", deal, TEAM, "2026-12-16");
+  assert.match(system, /Never guess/);
+  assert.match(system, /- "owner": .*One of: amna@joinsouq\.com, ahmad@souq\.capital/);
+  assert.ok(!system.includes('- "contact_name"'), "a detail that's already filled isn't asked for");
+  assert.match(system, /Today is 2026-12-16/);
+  assert.equal(user, "<desk_record>…</desk_record>");
+
+  const got = parseSuggestions(JSON.stringify({ suggest: [
+    { field: "next_step", value: "Send the agreement for signature", why: "email of Dec 15" },
+    { field: "owner", value: "Amna@JoinSouq.com", why: "Asana card" },
+    { field: "amount", value: "80,000", why: "application" },
+    { field: "contact_email", value: " RemoBrush@gmail.com ", why: "email" },
+    { field: "contact_name", value: "Someone Else", why: "already filled: dropped" },
+    { field: "due", value: "next Friday", why: "not a date: dropped" },
+    { field: "stage", value: "live", why: "not a detail Claude may set: dropped" },
+    { field: "ask", value: "", why: "empty: dropped" },
+    { field: "next_step", value: "A second next step", why: "listed twice: dropped" },
+  ] }), deal, TEAM, cleanInput);
+  assert.deepEqual(got, [
+    { field: "owner", value: "amna@joinsouq.com", why: "Asana card" },
+    { field: "contact_email", value: "remobrush@gmail.com", why: "email" },
+    { field: "amount", value: 80000, why: "application" },
+    { field: "next_step", value: "Send the agreement for signature", why: "email of Dec 15" },
+  ]);
+  assert.deepEqual(parseSuggestions('{"suggest":[{"field":"owner","value":"stranger@elsewhere.com","why":"x"}]}', deal, TEAM, cleanInput), [], "an owner who isn't on the team is dropped");
+  assert.deepEqual(parseSuggestions("not json", deal, TEAM, cleanInput), []);
+  assert.deepEqual(parseSuggestions('{"suggest": "nope"}', deal, TEAM, cleanInput), []);
+});
+
+// ---- document requests and new applications ---------------------------------------------------
+
+const LINK = "https://joinsouq.com/apply/documents?ref=1219999999999999.1AbCdEfGhIjKlMnOpQrStUv&t=abc123-_XYZ";
+const CARD = {
+  gid: "1219999999999999", name: "Sunny Goods (Lena Example)", url: "https://app.asana.com/0/1/1219999999999999", path: "funding", waitingOn: "Souq", sectionGid: "1218558113663017",
+  notes: `Submitted Dec 16, 2026 via the website: Funding\nContact: Lena Example, Founder · lena@sunnygoods.example · 555-0100\n\nDocument upload link to send after the intro call:\n${LINK}`,
+};
+
+test("document requests: the desk sends once, and only when it has the link and an email", async () => {
+  assert.equal(uploadLinkFrom(CARD.notes), LINK);
+  assert.equal(uploadLinkFrom("Full application: https://docs.google.com/document/d/abc"), null);
+
+  const db = testDb();
+  assert.equal(await syncCard(db, CARD, "Website"), "added");
+  let deal = (await listDeals(db))[0];
+  assert.equal(deal.upload_link, LINK);
+  assert.deepEqual(docsRequest(deal), { send: true, to: "lena@sunnygoods.example", name: "Lena Example", link: LINK, path: "funding" });
+
+  await setDealMeta(db, deal.id, { docs_sent_at: new Date().toISOString() });
+  deal = (await getDeal(db, deal.id)).deal;
+  assert.deepEqual(docsRequest(deal), { send: false, why: "sent" }, "moving it back and forth never sends a second email");
+
+  const byHand = await createDeal(db, { company: "Hand Made Co", kind: "accelerator" }, ME);
+  assert.deepEqual(docsRequest(byHand), { send: false, why: "no-link" });
+  await setDealMeta(db, byHand.id, { upload_link: LINK });
+  assert.deepEqual(docsRequest((await getDeal(db, byHand.id)).deal), { send: false, why: "no-email" });
+});
+
+test("document requests: a card Asana already sent from marks the deal, and an older deal picks its link up from the card", async () => {
+  const db = testDb();
+  await syncCard(db, { ...CARD, notes: "Contact: Lena Example · lena@sunnygoods.example" }, "Asana");
+  let deal = (await listDeals(db))[0];
+  assert.equal(deal.upload_link, null);
+  await syncCard(db, CARD, "Asana", { follow: true });
+  deal = (await getDeal(db, deal.id)).deal;
+  assert.equal(deal.upload_link, LINK, "picked up on the next sync");
+  assert.equal(deal.docs_sent_at, null);
+  await syncCard(db, { ...CARD, notes: `${CARD.notes}\n\n${SENT_MARK}: lena@sunnygoods.example, Dec 16` }, "Asana", { follow: true });
+  deal = (await getDeal(db, deal.id)).deal;
+  assert.ok(deal.docs_sent_at);
+  const first = deal.docs_sent_at;
+  await syncCard(db, { ...CARD, notes: `${CARD.notes}\n\n${SENT_MARK}: x` }, "Asana", { follow: true });
+  assert.equal((await getDeal(db, deal.id)).deal.docs_sent_at, first, "the time it was sent is set once");
+});
+
+test("new applications land on the desk complete: contact, ask, amount and their Drive folder", async () => {
+  const db = testDb();
+  await syncCard(db, CARD, "Website", { extra: { contact_name: "Lena Example", contact_email: "lena@sunnygoods.example", ask: "Inventory financing", amount: 60000, drive_url: "https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOpQrStUv", legal_name: null } });
+  const [deal] = await listDeals(db);
+  assert.deepEqual([deal.company, deal.contact_name, deal.contact_email, deal.ask, deal.amount, deal.kind, deal.source], ["Sunny Goods", "Lena Example", "lena@sunnygoods.example", "Inventory financing", 60000, "capital", "website"]);
+  assert.equal(deal.drive_url, "https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOpQrStUv");
+  assert.deepEqual(gaps(deal), ["owner", "next_step", "due"], "what's left is what only the team can decide");
+  // A card that's already on the desk isn't overwritten by a second pass.
+  assert.equal(await syncCard(db, CARD, "Website", { extra: { contact_name: "Someone Else" } }), "unchanged");
+  assert.equal((await listDeals(db))[0].contact_name, "Lena Example");
+});

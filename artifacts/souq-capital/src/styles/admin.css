@@ -386,6 +386,37 @@ button.dd-ball:hover { border-color: var(--dd-line); background: var(--dd-raise)
   .dd-brief-item { grid-template-columns: minmax(0, 1fr); }
   .dd-brief-actions { justify-content: flex-start; }
 }
+/* Follow-ups from calls, on a deal */
+.dd-followups { display: grid; gap: .45rem; margin-bottom: .6rem; }
+.dd-followups li { display: grid; gap: .1rem; }
+.dd-followups label { display: flex; align-items: flex-start; gap: .55rem; cursor: pointer; }
+.dd-followups input { flex: none; width: 1rem; height: 1rem; margin-top: .2rem; accent-color: var(--souq-coral); }
+.dd-followups li > .dd-small { padding-left: 1.55rem; }
+.dd-followup-done label span { color: var(--dd-muted); text-decoration: line-through; }
+.dd-callnotes summary { display: inline-block; cursor: pointer; font-size: 13.5px; }
+.dd-callnotes form { margin-top: .6rem; }
+.dd-turn-keep { display: flex; flex-wrap: wrap; gap: .2rem 1rem; }
+
+/* Fill in missing details */
+.dd-tidy { display: grid; gap: 1rem; }
+.dd-tidy-nudge { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .6rem 1rem; max-width: 64rem; margin-bottom: 1rem; padding: .7rem 1rem; border: 1px dashed var(--dd-line); border-radius: 12px; }
+.dd-tidy-nudge .dd-btn { padding: .35rem .8rem; font-size: 13.5px; }
+.dd-tidy-list { display: grid; }
+.dd-tidy-row { display: grid; gap: .45rem; padding: .9rem 0; border-top: 1px solid var(--dd-line); }
+.dd-tidy-head { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .8rem; }
+.dd-tidy-head .dd-btn { margin-left: auto; padding: .3rem .75rem; font-size: 13px; }
+.dd-tidy-head .dd-btn + .dd-btn { margin-left: 0; }
+.dd-tidy-name { font-size: 1rem; font-weight: 600; text-align: left; }
+.dd-tidy-offer { display: grid; grid-template-columns: 7.5rem minmax(0, 1fr) auto; align-items: center; gap: .3rem .9rem; padding: .45rem .7rem; border-radius: 10px; background: var(--dd-raise); }
+.dd-tidy-field { font-size: 12.5px; font-weight: 600; color: var(--dd-muted); }
+.dd-tidy-value { overflow-wrap: anywhere; }
+.dd-tidy-value em { font-style: normal; font-size: 12.5px; }
+.dd-tidy-acts { display: flex; align-items: center; gap: .7rem; }
+.dd-tidy-acts .dd-btn { padding: .25rem .7rem; font-size: 13px; }
+@media (max-width: 620px) {
+  .dd-tidy-offer { grid-template-columns: minmax(0, 1fr); }
+}
+
 /* Ask: clients down the left, the conversation on the right */
 .dd-ask { display: grid; grid-template-columns: 15rem minmax(0, 1fr); gap: 1.25rem; align-items: start; }
 .dd-ask-clients { position: sticky; top: 5rem; display: grid; gap: .6rem; max-height: calc(100vh - 7rem); overflow-y: auto; padding-right: .25rem; }

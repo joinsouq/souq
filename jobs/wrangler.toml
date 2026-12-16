@@ -16,9 +16,18 @@ max_batch_size = 1
 max_batch_timeout = 0
 max_retries = 1
 
+# The Deal Desk's hourly check (email and calls). The Worker only rings the bell:
+# it calls the site at SITE_URL with CRON_KEY, and the site does the checking.
+[triggers]
+crons = ["7 * * * *"]
+
+[vars]
+SITE_URL = "https://joinsouq.com"
+
 [observability]
 enabled = true
 
 # Secrets (set with `wrangler secret put <NAME> -c jobs/wrangler.toml`):
 #   ANTHROPIC_API_KEY, ANTHROPIC_MODEL, UNDERWRITING_MODEL, SOUQ_FILTER_SKILL,
-#   GOOGLE_SERVICE_ACCOUNT_KEY, GOOGLE_DRIVE_ID, ASANA_TOKEN, ASANA_PROJECT_ID
+#   GOOGLE_SERVICE_ACCOUNT_KEY, GOOGLE_DRIVE_ID, ASANA_TOKEN, ASANA_PROJECT_ID,
+#   CRON_KEY (the same value as the site's CRON_KEY; see DEPLOY.md, "Background check")

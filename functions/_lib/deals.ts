@@ -53,6 +53,9 @@ export type Deal = {
   drive_url: string | null;
   created_at: string;
   updated_at: string;
+  /** The founder's private document-upload link, and when the request for documents was emailed to them. */
+  upload_link?: string | null;
+  docs_sent_at?: string | null;
 };
 export type DealEvent = { id: number; deal_id: string; at: string; who: string; kind: "note" | "change" | "created"; text: string };
 
@@ -350,6 +353,31 @@ export function dealFromCard(card: AsanaCard): DealInput & { source: string } {
   };
 }
 
+// ---- Asking the founder for their documents ---------------------------------------------
+
+/** What the Asana card is marked with once the founder has been emailed their upload link. */
+export const SENT_MARK = "Upload link emailed to founder";
+/** The founder's private upload link, as it's written on a card. */
+export const uploadLinkFrom = (notes: string) => notes.match(/https?:\/\/[^\s/]+\/apply\/documents\?ref=[\w.-]+&t=[\w.-]+/)?.[0] ?? null;
+
+/** Sets the upload link or the "documents requested" time. A null leaves that one as it is. */
+export async function setDealMeta(db: Db, id: string, meta: { upload_link?: string | null; docs_sent_at?: string | null }) {
+  if (meta.upload_link) await db.prepare("UPDATE deals SET upload_link = ? WHERE id = ?").bind(meta.upload_link, id).run();
+  if (meta.docs_sent_at) await db.prepare("UPDATE deals SET docs_sent_at = ? WHERE id = ?").bind(meta.docs_sent_at, id).run();
+}
+
+/**
+ * Whether the desk can email this founder their document request itself, and
+ * if not, why. It's sent once per deal: moving a deal back and forth doesn't
+ * send it again.
+ */
+export function docsRequest(deal: Deal): { send: true; to: string; name: string; link: string; path: "funding" | "accelerator" | "3pl" } | { send: false; why: "sent" | "no-link" | "no-email" } {
+  if (deal.docs_sent_at) return { send: false, why: "sent" };
+  if (!deal.upload_link) return { send: false, why: "no-link" };
+  if (!deal.contact_email) return { send: false, why: "no-email" };
+  return { send: true, to: deal.contact_email, name: deal.contact_name || deal.company, link: deal.upload_link, path: deal.kind === "3pl" ? "3pl" : deal.kind === "accelerator" ? "accelerator" : "funding" };
+}
+
 /**
  * Brings one Asana card into the desk.
  * - No deal for it yet: adds one.
@@ -358,15 +386,24 @@ export function dealFromCard(card: AsanaCard): DealInput & { source: string } {
  *   those back to the card, so the two agree). Owner and deadline are only
  *   filled in when the desk has none, so nothing typed on the desk is lost.
  *   Without `follow`, an existing deal is left alone.
+ * - `extra`: details to set on a deal being added, from the application itself.
  */
-export async function syncCard(db: Db, card: AsanaCard, who: string, opts: { follow?: boolean } = {}): Promise<"added" | "updated" | "unchanged"> {
+export async function syncCard(db: Db, card: AsanaCard, who: string, opts: { follow?: boolean; extra?: DealInput } = {}): Promise<"added" | "updated" | "unchanged"> {
   const existing = await db.prepare("SELECT * FROM deals WHERE asana_gid = ?").bind(card.gid).first<Deal>();
+  const notes = String(card.notes || "");
+  const meta = { upload_link: uploadLinkFrom(notes), docs_sent_at: notes.includes(SENT_MARK) ? nowIso() : null };
   if (!existing) {
-    const { source, ...input } = dealFromCard(card);
-    await createDeal(db, input, who, { source, asana_gid: card.gid, asana_url: card.url ?? null });
+    const { source, ...fromCard } = dealFromCard(card);
+    // What the website already knows first-hand (the founder's own answers) beats what can be read back off the card.
+    const known = Object.fromEntries(Object.entries(opts.extra || {}).filter(([, v]) => v != null && v !== "")) as DealInput;
+    const input = { ...fromCard, ...known };
+    const made = await createDeal(db, input, who, { source, asana_gid: card.gid, asana_url: card.url ?? null });
+    await setDealMeta(db, made.id, meta);
     return "added";
   }
   if (!opts.follow) return "unchanged";
+  // The upload link and "documents requested" are picked up from the card once, and never overwritten.
+  await setDealMeta(db, existing.id, { upload_link: existing.upload_link ? null : meta.upload_link, docs_sent_at: existing.docs_sent_at ? null : meta.docs_sent_at });
 
   const patch: DealInput = {};
   const stage = stageForSection(card.sectionGid, card.sectionName);

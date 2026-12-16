@@ -669,6 +669,8 @@ export async function fetchTexts(f: Fetch, token: string, mailbox: string, ids: 
 
 export type BriefItem = {
   kind: "owe" | "replied" | "new" | "about" | "chase";
+  /** Set when the line comes from a call rather than an email: the follow-up to tick off. */
+  followup_id?: number;
   /** One sentence, ready to show. */
   text: string; detail: string | null;
   deal_id: string | null; company: string; thread_id: string; mailbox: string; at: string | null;
@@ -687,7 +689,9 @@ const noStop = (s: string) => s.replace(/[.\s]+$/, "");
  * asks Claude anything: it only arranges what's already known, so opening the
  * desk is instant and the list can't say something the emails didn't.
  */
-export function buildBrief(deals: BriefDeal[], linked: ThreadRow[], inbox: ThreadRow[], me: string, now = Date.now()): BriefItem[] {
+type BriefFollowup = { id: number; deal_id: string; title: string | null; held_at: string | null; owner: string | null; text: string; side: "us" | "them" };
+
+export function buildBrief(deals: BriefDeal[], linked: ThreadRow[], inbox: ThreadRow[], me: string, now = Date.now(), followups: BriefFollowup[] = []): BriefItem[] {
   const open = new Map(deals.filter((d) => !["live", "passed", "rejected"].includes(d.stage)).map((d) => [d.id, d]));
   const items: BriefItem[] = [];
   const mineFirst = (a: BriefItem, b: BriefItem) => Number(b.mine) - Number(a.mine) || String(b.at).localeCompare(String(a.at));
@@ -708,6 +712,24 @@ export function buildBrief(deals: BriefDeal[], linked: ThreadRow[], inbox: Threa
       if (once("chase")) items.push({ ...base, kind: "chase", text: `${deal.company} still ${lower(noStop(t.owe)).replace(/^(to )?/, "needs to ")}, ${daysAgo(t.last_at, now)} days on.` });
     }
   }
+  // What was promised on calls. Ours show straight away; theirs once a few days have gone by. At most three a deal.
+  const perDeal = new Map<string, number>();
+  for (const fu of followups) {
+    const deal = open.get(fu.deal_id);
+    if (!deal) continue;
+    const days = daysAgo(fu.held_at, now);
+    if (fu.side === "them" && days < 4) continue;
+    const n = perDeal.get(`${fu.side}:${deal.id}`) || 0;
+    if (n >= 3) continue;
+    perDeal.set(`${fu.side}:${deal.id}`, n + 1);
+    const mine = !fu.owner || fu.owner === me;
+    const when = fu.held_at ? `the ${new Date(fu.held_at).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "America/New_York" })} call` : "a call";
+    items.push({
+      kind: fu.side === "us" ? "owe" : "chase", followup_id: fu.id, deal_id: deal.id, company: deal.company, thread_id: `call-${fu.id}`, mailbox: fu.owner || me, at: fu.held_at, mine,
+      detail: `From ${when}${fu.title ? `: ${fu.title}` : ""}`,
+      text: fu.side === "us" ? `${deal.company}: ${lower(noStop(fu.text))} (ours, from ${when}).` : `${deal.company} said they'd ${lower(noStop(fu.text))}, ${days} days ago.`,
+    });
+  }
   for (const t of inbox) {
     if (t.mailbox !== me || inboxPlace(t) !== "reply" || (t.guess !== "deal" && t.guess !== "existing")) continue;
     const about = t.guess === "existing" && t.guess_deal_id ? open.get(t.guess_deal_id) : undefined;
@@ -718,7 +740,7 @@ export function buildBrief(deals: BriefDeal[], linked: ThreadRow[], inbox: Threa
     });
   }
   const order = ["owe", "replied", "new", "about", "chase"];
-  return items.sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind) || mineFirst(a, b)).slice(0, 12);
+  return items.sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind) || mineFirst(a, b)).slice(0, 16);
 }
 
 // ---- Saving a reply as a Gmail draft -------------------------------------------------------

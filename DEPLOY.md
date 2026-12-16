@@ -201,9 +201,43 @@ The scoping is done in code, not by asking Claude nicely: the only files it can 
 
 A deal with no Drive link gets folders from the Souq Clients drive with the company's name offered as candidates; "Use this" saves it as the deal's Drive link. A Drive link that points at one Google Doc gives Claude that one document. Files must be reachable by the site's Google service account (the same one the upload flow uses), which means inside the Souq Clients shared drive.
 
-Conversations are not stored: they live in the browser tab and clear when the desk is closed. Document contents go to Claude to answer the question and are not kept by the site. No new secrets or tables: it uses `ANTHROPIC_API_KEY`, `GOOGLE_SERVICE_ACCOUNT_KEY`, `GOOGLE_DRIVE_ID` and `ASANA_TOKEN`, which the site already has.
+Conversations are not stored: they live in the browser tab and clear when the desk is closed. An answer worth keeping can be saved from under it: to the deal's notes, or as a Google Doc in the client's Drive folder. Document contents go to Claude to answer the question and are not kept by the site. No new secrets or tables: it uses `ANTHROPIC_API_KEY`, `GOOGLE_SERVICE_ACCOUNT_KEY`, `GOOGLE_DRIVE_ID` and `ASANA_TOKEN`, which the site already has.
 
 Code: `functions/_lib/chat.ts` (what Claude is shown and allowed to open), `chat` routes in `functions/api/admin/[[route]].ts`, reader shared with underwriting in `functions/_lib/underwrite.ts`.
+
+### Background check (hourly)
+
+So the desk is current before anyone opens it, the `souq-jobs` Worker rings a bell once an hour (`[triggers]` in `jobs/wrangler.toml`): it calls `POST /api/desk-cron` on the site, and the site checks every connected mailbox and reads new calls. The Worker holds nothing but the site's address and a key. One-time setup, three commands, from the repo folder:
+
+1. `openssl rand -hex 24` and copy what it prints.
+2. `npx wrangler pages secret put CRON_KEY --project-name souqweb` and paste it.
+3. `npx wrangler secret put CRON_KEY -c jobs/wrangler.toml` and paste the same value.
+
+Then push (the Worker redeploys itself on push; or `pnpm jobs:deploy`). Until `CRON_KEY` is set in both places, `/api/desk-cron` answers 404 to everyone and nothing runs in the background; the desk still checks when someone opens it. `pnpm jobs:logs` shows a `desk check 200 {...}` line each hour with counts only. The address the Worker calls is `SITE_URL` in `jobs/wrangler.toml`.
+
+### Calls (Granola)
+
+What gets promised on a call reaches the deal it was about. Claude reads Granola's own summary of each new call against the list of deals, and files per deal: one line on the deal's history, and the follow-ups ("We owe: send the agreement", "They owe: share Shopify access"). Follow-ups show on the deal under **From calls** and on the Today brief until someone ticks them off. An internal call that covers several deals files follow-ups on each. A call's text is read and dropped: only the follow-ups, the history line, and the note's id and title are stored (tables `followups` and `calls`).
+
+Two ways in:
+
+- **Paste** (works now): on any deal, From calls > Paste call notes.
+- **Automatic** (needs Granola's API, which is on their Business and Enterprise plans): in the Granola desktop app, Settings > Connectors > API keys > Create new key, with the Personal notes scope. Then `npx wrangler pages secret put GRANOLA_API_KEY --project-name souqweb` and paste it. New and edited notes are then read on the hourly check and when the desk opens.
+
+The key reads every note its owner can see, so the summary of every call in the last two weeks goes to Claude to decide whether it's about a deal, including calls that aren't Souq's. To limit that, keep Souq calls in one Granola folder and set its id: `npx wrangler pages secret put GRANOLA_FOLDER_ID --project-name souqweb` (looks like `fol_` plus 14 characters). Then only that folder is ever read.
+
+Code: `functions/_lib/calls.ts`.
+
+### Fill in missing details
+
+More > **Fill in missing details** (also offered at the top of Today when deals are thin). For each open deal Claude reads the Asana card and comments, the email notes, call follow-ups and the application in the Drive folder, and suggests what's blank: owner, contact, ask, amount, next step, deadline, and a Drive folder for deals that link to none or to a single document. Nothing is saved until someone accepts a suggestion; each one passes the same checks as something typed on the desk (an owner has to be on the team, a deadline has to be a date), and Claude is told to leave a detail out rather than guess. Code: `functions/_lib/tidy.ts`, `suggestFor` in `functions/_lib/deskwork.ts`.
+
+### What no longer needs Asana
+
+- **New applications land on the desk complete.** The website hands the desk the founder's own answers (contact, email, what they want, the amount for funding, and their Drive folder), not what can be read back off the Asana card.
+- **Document requests are sent from the desk.** Moving a deal to Documents requested emails the founder their private upload link, once per deal. The desk sends it itself when it has the link and a contact email. While the deal still has an Asana card, the card is marked as sent before it moves, which is what stops Asana's own trigger sending a second email; if the card can't be marked, the desk sends nothing and Asana's trigger does it, as before. A deal with no Asana card just gets the email. Code: `sendDocsRequest` in `functions/_lib/deskwork.ts`.
+
+What still depends on Asana, so it can't be switched off yet: the website creates the Asana card first and fails the submission if it can't; the founder's upload link is tied to the card's id; and the cover sheet, quick look, underwriting memo and Viktor all post their results as comments on the card. Retiring Asana means moving those three onto the deal.
 
 ### How it stays in step with Asana (until Asana is retired)
 

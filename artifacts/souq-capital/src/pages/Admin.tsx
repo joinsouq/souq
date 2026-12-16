@@ -32,7 +32,17 @@ type Deal = {
 };
 type DealEvent = { id: number; at: string; who: string; kind: "note" | "change" | "created"; text: string };
 type MailStatus = { ready: boolean; connected: boolean; reconnect?: boolean; synced_at?: string | null; inbox: number; team: { email: string; connected: boolean }[] };
-type Me = { email: string; team: string[]; mail?: MailStatus };
+type Me = { email: string; team: string[]; mail?: MailStatus; calls?: boolean };
+/** Something someone said they'd do on a call, kept on the deal until it's ticked off. */
+type Followup = { id: number; deal_id: string; source: "call" | "pasted"; title: string | null; held_at: string | null; text: string; side: "us" | "them"; done_at: string | null; done_by: string | null };
+const DOCS_SAID: Record<string, string> = {
+  emailed: " Their upload link was emailed to them.",
+  sent: "",
+  "no-link": " No upload link on this deal, so nothing was emailed: send the request by hand.",
+  "no-email": " No contact email on this deal, so the upload link wasn't emailed: add one, or send it by hand.",
+  failed: " The upload link email didn't go out. Send it by hand.",
+  asana: "",
+};
 const NO_MAIL: MailStatus = { ready: false, connected: false, inbox: 0, team: [] };
 type Patch = Partial<Record<keyof Deal, string | number | null>>;
 type FieldErrors = Record<string, string>;
@@ -364,7 +374,7 @@ function DealCard({ deal: d, kind, onOpen, onFlip, onDraft }: { deal: Deal; kind
 
 type BriefItem = {
   kind: "owe" | "replied" | "new" | "about" | "chase"; text: string; detail: string | null;
-  deal_id: string | null; company: string; thread_id: string; mailbox: string; at: string | null; mine: boolean;
+  deal_id: string | null; company: string; thread_id: string; mailbox: string; at: string | null; mine: boolean; followup_id?: number;
 };
 const BRIEF_TAG: Record<BriefItem["kind"], string> = { owe: "You owe", replied: "They replied", new: "New company", about: "Not linked yet", chase: "Chase" };
 
@@ -382,16 +392,19 @@ function Brief({ stamp, onOpen, onDraft, onInbox, onFail }: {
 
   async function done(it: BriefItem) {
     setItems((all) => (all || []).filter((x) => x !== it));
-    try { await api(`threads/${it.thread_id}/done`, "POST", { mailbox: it.mailbox }); } catch (e) { onFail(e); }
+    try {
+      if (it.followup_id) await api(`followups/${it.followup_id}/done`, "POST", {});
+      else await api(`threads/${it.thread_id}/done`, "POST", { mailbox: it.mailbox });
+    } catch (e) { onFail(e); }
   }
   return (
-    <section className="dd-brief" aria-label="From your emails">
-      <h2>From your emails <span className="dd-group-n">{items.length}</span></h2>
-      <p className="dd-muted dd-small">What Claude found reading the last two weeks of deal email.</p>
+    <section className="dd-brief" aria-label="From your emails and calls">
+      <h2>From your emails and calls <span className="dd-group-n">{items.length}</span></h2>
+      <p className="dd-muted dd-small">What Claude found reading the last two weeks of deal email and call notes.</p>
       <ul>
         {items.map((it) => (
           <li key={`${it.kind}:${it.mailbox}:${it.thread_id}`} className={`dd-brief-item dd-brief-${it.kind}`}>
-            <span className="dd-brief-tag">{it.kind === "owe" && !it.mine ? "Owed" : BRIEF_TAG[it.kind]}</span>
+            <span className="dd-brief-tag">{it.followup_id ? (it.kind === "owe" ? "From a call" : "Chase") : it.kind === "owe" && !it.mine ? "Owed" : BRIEF_TAG[it.kind]}</span>
             <div className="dd-brief-body">
               <p>{it.text}</p>
               {it.detail && <p className="dd-muted dd-small">{it.detail}</p>}
@@ -670,9 +683,133 @@ function Inbox({ mail, deals, checking, onCheck, onAdd, onChanged, onFail }: {
   );
 }
 
+// ---- Fill in the blanks: Claude suggests what each deal is missing ------------------------
+
+type TidyField = "owner" | "contact_name" | "contact_email" | "legal_name" | "ask" | "amount" | "next_step" | "due";
+const TIDY_LABEL: Record<TidyField, string> = { owner: "Owner", contact_name: "Contact", contact_email: "Contact email", legal_name: "Legal name", ask: "Ask", amount: "Amount", next_step: "Next step", due: "Deadline" };
+const TIDY_COUNTED: TidyField[] = ["owner", "contact_name", "contact_email", "ask", "amount", "next_step", "due"];
+/** The same rule the server uses: what an open deal is missing. */
+const missingOn = (d: Deal): TidyField[] =>
+  isClosedStage(d.stage) ? [] : TIDY_COUNTED.filter((f) => (d[f] == null || d[f] === "") && !(f === "due" && d.stage === "live"));
+type TidyResult = {
+  missing: TidyField[]; problem: string | null;
+  suggestions: { field: TidyField; value: string | number; why: string }[];
+  folders: { id: string; name: string; url: string; why: string }[];
+};
+const hasFolder = (d: Deal) => /drive\.google\.com\/drive\/(u\/\d+\/)?folders\//.test(d.drive_url || "");
+
+function Tidy({ deals, me, onClose, onSaved, onOpen, onAuth }: {
+  deals: Deal[]; me: Me; onClose: () => void; onSaved: (d: Deal) => void; onOpen: (id: string) => void; onAuth: (clientId?: string) => void;
+}) {
+  // The list is fixed when the screen opens, so rows don't jump about as they're filled in.
+  const [rows] = useState(() => deals.filter((d) => missingOn(d).length > 0 || (!isClosedStage(d.stage) && !hasFolder(d)))
+    .sort((a, b) => ASK_STAGES.indexOf(a.stage) - ASK_STAGES.indexOf(b.stage) || a.company.localeCompare(b.company)).map((d) => d.id));
+  const [got, setGot] = useState<Record<string, TidyResult | "loading" | "failed">>({});
+  const [skipped, setSkipped] = useState<Record<string, boolean>>({});
+  const [running, setRunning] = useState(false);
+  const [error, setError] = useState("");
+  const stop = useRef(false);
+  useEffect(() => () => { stop.current = true; }, []);
+  const byId = (id: string) => deals.find((d) => d.id === id);
+  const fail = (e: unknown) => { const err = e as ApiError; if (err.status === 401) onAuth(err.data?.clientId); else setError(err.data?.error || "That didn't save. Try again."); };
+
+  const suggest = useCallback(async (id: string) => {
+    setGot((all) => ({ ...all, [id]: "loading" }));
+    try { const r = await api<TidyResult>(`deals/${id}/suggest`, "POST", {}); setGot((all) => ({ ...all, [id]: r })); }
+    catch { setGot((all) => ({ ...all, [id]: "failed" })); }
+  }, []);
+  async function suggestAll() {
+    setRunning(true);
+    // Two at a time: quick enough, and gentle on Claude and Drive.
+    const queue = rows.filter((id) => !got[id] || got[id] === "failed");
+    const worker = async () => { for (let id = queue.shift(); id && !stop.current; id = queue.shift()) await suggest(id); };
+    await Promise.all([worker(), worker()]);
+    setRunning(false);
+  }
+  async function accept(d: Deal, patch: Record<string, string | number>, keys: string[]) {
+    setError("");
+    try {
+      const r = await api<{ deal: Deal }>(`deals/${d.id}`, "PATCH", patch);
+      onSaved(r.deal);
+      setSkipped((all) => ({ ...all, ...Object.fromEntries(keys.map((k) => [`${d.id}:${k}`, true])) }));
+    } catch (e) { fail(e); }
+  }
+  const shown = (v: string | number, f: TidyField) => (f === "amount" && typeof v === "number" ? money(v) : f === "owner" ? firstName(String(v)) : String(v));
+  const done = rows.filter((id) => got[id] && got[id] !== "loading").length;
+
+  return (
+    <Panel title="Fill in missing details" onClose={onClose}>
+      <div className="dd-tidy">
+        <p className="dd-muted">
+          Claude reads each deal's Asana card, emails, call follow-ups and application, and suggests what's blank. Nothing is saved until you accept it, and it leaves a detail empty when it can't find support for one.
+        </p>
+        <div className="dd-actions">
+          <button type="button" className="dd-btn dd-btn-primary" onClick={suggestAll} disabled={running || done === rows.length}>
+            {running ? `Reading… ${done} of ${rows.length}` : done === rows.length && rows.length > 0 ? "All read" : `Suggest for all ${rows.length}`}
+          </button>
+          {running && <button type="button" className="dd-link" onClick={() => { stop.current = true; setRunning(false); }}>Stop</button>}
+        </div>
+        {error && <p className="dd-error" role="alert">{error}</p>}
+        {rows.length === 0 && <div className="dd-empty"><p>Nothing to fill in.</p><p className="dd-muted">Every open deal has its details and a Drive folder.</p></div>}
+        <ul className="dd-tidy-list">
+          {rows.map((id) => {
+            const d = byId(id);
+            if (!d) return null;
+            const r = got[id];
+            const res = r && typeof r === "object" ? r : null;
+            const left = missingOn(d);
+            const offers = (res?.suggestions || []).filter((s) => (d[s.field] == null || d[s.field] === "") && !skipped[`${id}:${s.field}`]);
+            const folders = !hasFolder(d) ? (res?.folders || []).filter((f) => !skipped[`${id}:folder:${f.id}`]) : [];
+            return (
+              <li key={id} className="dd-tidy-row">
+                <div className="dd-tidy-head">
+                  <button type="button" className="dd-link dd-tidy-name" onClick={() => onOpen(id)}>{d.company}</button>
+                  <span className="dd-muted dd-small">{STAGE_LABEL[d.stage]}</span>
+                  {!r && <button type="button" className="dd-btn" onClick={() => suggest(id)} disabled={running}>Suggest</button>}
+                  {r === "loading" && <span className="dd-muted dd-small">Reading…</span>}
+                  {r === "failed" && <button type="button" className="dd-btn" onClick={() => suggest(id)}>Try again</button>}
+                  {offers.length > 1 && <button type="button" className="dd-btn" onClick={() => accept(d, Object.fromEntries(offers.map((s) => [s.field, s.value])), offers.map((s) => s.field))}>Accept all {offers.length}</button>}
+                </div>
+                <p className="dd-small dd-muted">
+                  {left.length ? `Missing: ${left.map((f) => TIDY_LABEL[f].toLowerCase()).join(", ")}` : "Details complete"}{!hasFolder(d) ? `${left.length ? " · " : ""}${d.drive_url ? "links to one document, not their folder" : "no Drive folder linked"}` : ""}
+                </p>
+                {res?.problem && <p className="dd-small dd-ask-warn">{res.problem}</p>}
+                {offers.map((s) => (
+                  <div key={s.field} className="dd-tidy-offer">
+                    <span className="dd-tidy-field">{TIDY_LABEL[s.field]}</span>
+                    <span className="dd-tidy-value"><strong>{shown(s.value, s.field)}</strong>{s.why && <em className="dd-muted"> from {s.why}</em>}</span>
+                    <span className="dd-tidy-acts">
+                      <button type="button" className="dd-btn dd-btn-primary" onClick={() => accept(d, { [s.field]: s.value }, [s.field])}>Accept</button>
+                      <button type="button" className="dd-link" onClick={() => setSkipped((all) => ({ ...all, [`${id}:${s.field}`]: true }))}>Skip</button>
+                    </span>
+                  </div>
+                ))}
+                {folders.map((f) => (
+                  <div key={f.id} className="dd-tidy-offer">
+                    <span className="dd-tidy-field">Drive folder</span>
+                    <span className="dd-tidy-value"><a className="dd-link" href={f.url} target="_blank" rel="noreferrer">{f.name}</a><em className="dd-muted"> {f.why.toLowerCase()}</em></span>
+                    <span className="dd-tidy-acts">
+                      <button type="button" className="dd-btn dd-btn-primary" onClick={() => accept(d, { drive_url: f.url }, folders.map((x) => `folder:${x.id}`))}>Use this</button>
+                      <button type="button" className="dd-link" onClick={() => setSkipped((all) => ({ ...all, [`${id}:folder:${f.id}`]: true }))}>Skip</button>
+                    </span>
+                  </div>
+                ))}
+                {res && !res.problem && offers.length === 0 && folders.length === 0 && (left.length > 0 || !hasFolder(d)) && (
+                  <p className="dd-small dd-muted">Nothing more Claude can support from what's on file. Open the deal to fill the rest in by hand.</p>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+        <p className="dd-small dd-muted">Signed in as {me.email}. Accepted changes show in each deal's history under your name.</p>
+      </div>
+    </Panel>
+  );
+}
+
 // ---- Ask: a chat with Claude, one client at a time --------------------------------------
 
-type AskTurn = { role: "user" | "assistant"; content: string; opened?: { id: string; path: string }[]; skipped?: string[]; failed?: boolean; skill?: { name: string; label: string } | null };
+type AskTurn = { saved?: string; role: "user" | "assistant"; content: string; opened?: { id: string; path: string }[]; skipped?: string[]; failed?: boolean; skill?: { name: string; label: string } | null };
 type AskSources = {
   drive: { url: string | null; kind: "folder" | "file" | null; problem: string | null; files: { id: string; path: string; readable: boolean }[]; candidates: { id: string; name: string; url: string }[] };
   asana: string | null; emails: number; notes: number;
@@ -731,6 +868,22 @@ function Ask({ deals, start, onOpenDeal, onLinked, onFail }: {
       say({ role: "assistant", content: err.data?.error || "That didn't go through. Try again.", failed: true });
     }
     setBusy(null);
+  }
+  /** Keeps an answer: as a note on the deal, or as a Google Doc in the client's Drive folder. */
+  async function keep(n: number, to: "notes" | "drive") {
+    const id = client;
+    const turn = (talks[id] || [])[n];
+    const asked = [...(talks[id] || []).slice(0, n)].reverse().find((t) => t.role === "user")?.content || "";
+    const mark = (saved: string) => setTalks((all) => ({ ...all, [id]: (all[id] || []).map((t, i) => (i === n ? { ...t, saved } : t)) }));
+    mark("Saving…");
+    try {
+      const r = await api<{ url?: string; cut?: boolean }>("chat/save", "POST", { deal_id: id, to, text: turn.content, title: asked });
+      mark(to === "drive" ? `Saved to their Drive folder|${r.url || ""}` : r.cut ? "Saved to the deal's notes (the first 4,000 characters; save long ones to Drive)" : "Saved to the deal's notes");
+    } catch (e) {
+      const err = e as ApiError;
+      if (err.status === 401) onFail(e);
+      mark(err.data?.error || "Couldn't save that. Try again.");
+    }
   }
   async function useFolder(c: { url: string }) {
     if (!deal) return;
@@ -803,9 +956,9 @@ function Ask({ deals, start, onOpenDeal, onLinked, onFail }: {
                 <span className={`dd-src${got.emails ? "" : " dd-src-off"}`}>{got.emails} {got.emails === 1 ? "email thread" : "email threads"}</span>
                 <span className={`dd-src${got.notes ? "" : " dd-src-off"}`}>{got.notes} {got.notes === 1 ? "note" : "notes"}</span>
                 {got.drive.problem && <p className="dd-small dd-ask-warn">{got.drive.problem}</p>}
-                {!got.drive.url && got.drive.candidates.length > 0 && (
+                {got.drive.kind !== "folder" && got.drive.candidates.length > 0 && (
                   <p className="dd-small dd-ask-warn">
-                    Is one of these their folder? {got.drive.candidates.map((c) => (
+                    {got.drive.url ? "This deal links to one document, so that's all Claude can read. Is this their whole folder? " : "Is one of these their folder? "}{got.drive.candidates.map((c) => (
                       <span key={c.id} className="dd-ask-cand"><a className="dd-link" href={c.url} target="_blank" rel="noreferrer">{c.name}</a> <button type="button" className="dd-btn" onClick={() => useFolder(c)}>Use this</button></span>
                     ))}
                   </p>
@@ -829,6 +982,16 @@ function Ask({ deals, start, onOpenDeal, onLinked, onFail }: {
               {t.skill && <p className="dd-small dd-muted">Used Souq's {t.skill.label.toLowerCase()} skill</p>}
               {t.opened && t.opened.length > 0 && <p className="dd-small dd-muted">Read: {t.opened.map((f) => f.path).join(", ")}</p>}
               {t.skipped && t.skipped.length > 0 && <p className="dd-small dd-ask-warn">Not read: {t.skipped.join("; ")}</p>}
+              {deal && t.role === "assistant" && !t.failed && (
+                <p className="dd-small dd-turn-keep">
+                  {t.saved
+                    ? <span className="dd-muted" role="status">{t.saved.split("|")[0]}{t.saved.split("|")[1] && <> · <a className="dd-link" href={t.saved.split("|")[1]} target="_blank" rel="noreferrer">Open it</a></>}</span>
+                    : <>
+                        <button type="button" className="dd-link" onClick={() => keep(n, "notes")}>Save to deal notes</button>
+                        {got?.drive.kind === "folder" && !got.drive.problem && <button type="button" className="dd-link" onClick={() => keep(n, "drive")}>Save to their Drive folder</button>}
+                      </>}
+                </p>
+              )}
             </div>
           ))}
           {busy === client && <div className="dd-turn dd-turn-assistant dd-turn-wait"><p className="dd-muted">{deal ? "Reading their file…" : "Thinking…"}</p></div>}
@@ -843,7 +1006,7 @@ function Ask({ deals, start, onOpenDeal, onLinked, onFail }: {
           />
           <button type="submit" className="dd-btn dd-btn-primary" disabled={!text.trim() || Boolean(busy)}>{busy ? "Asking…" : "Ask"}</button>
         </form>
-        <p className="dd-small dd-muted dd-ask-foot">Claude can read here but can't send or change anything. Conversations aren't saved: they clear when you close the desk.{turns.length > 0 && <> <button type="button" className="dd-link" onClick={() => setTalks((all) => ({ ...all, [client]: [] }))} disabled={Boolean(busy)}>Start over</button></>}</p>
+        <p className="dd-small dd-muted dd-ask-foot">Claude can read here but can't send or change anything. Conversations clear when you close the desk, so save the answers you want to keep.{turns.length > 0 && <> <button type="button" className="dd-link" onClick={() => setTalks((all) => ({ ...all, [client]: [] }))} disabled={Boolean(busy)}>Start over</button></>}</p>
       </section>
     </div>
   );
@@ -938,6 +1101,7 @@ function Desk({ me, onSignedOut, theme, onTheme }: { me: Me; onSignedOut: () => 
   const [error, setError] = useState("");
   const [view, setView] = useState<View>("board");
   const [askAbout, setAskAbout] = useState<string | null>(null);
+  const [tidying, setTidying] = useState(false);
   const [filter, setFilter] = useState<Filter>("open");
   const [sort, setSort] = useState<Sort>("due");
   const [mine, setMine] = useState(false);
@@ -1021,8 +1185,9 @@ function Desk({ me, onSignedOut, theme, onTheme }: { me: Me; onSignedOut: () => 
   async function change(d: Deal, patch: Patch, said: string, isUndo = false) {
     put({ ...d, ...patch } as Deal);
     try {
-      const r = await api<{ deal: Deal; asana: string }>(`deals/${d.id}`, "PATCH", patch);
+      const r = await api<{ deal: Deal; asana: string; docs?: string | null }>(`deals/${d.id}`, "PATCH", patch);
       put(r.deal);
+      said += r.docs ? (DOCS_SAID[r.docs] || "").replace(/^ /, ". ").replace(/\.$/, "") : "";
       setUndo(isUndo ? null : { id: d.id, patch: Object.fromEntries(Object.keys(patch).map((k) => [k, d[k as keyof Deal]])) as Patch });
       setNotice(`${d.company}: ${isUndo ? "put back" : said}.${r.asana === "failed" ? " The Asana card didn't update." : ""}`);
     } catch (e) { put(d); fail(e); }
@@ -1120,6 +1285,8 @@ function Desk({ me, onSignedOut, theme, onTheme }: { me: Me; onSignedOut: () => 
       if (result === "connected") { refreshMail().then(() => checkMail(false)); return; }
     }
     if (me.mail?.connected) checkMail(true);
+    // New calls are read every hour in the background; opening the desk also asks, quietly.
+    if (me.calls) api("calls/sync", "POST", {}).catch(() => {});
   }, [me, checkMail, refreshMail]);
 
   async function signOut() {
@@ -1170,6 +1337,9 @@ function Desk({ me, onSignedOut, theme, onTheme }: { me: Me; onSignedOut: () => 
               </button>
               <button type="button" onClick={() => { closeMenu(); downloadCsv(view === "all" ? shown : scoped); }}>
                 Download as a spreadsheet<small>{view === "all" ? "The deals listed now" : "Every deal on the desk"}</small>
+              </button>
+              <button type="button" onClick={() => { closeMenu(); setTidying(true); }}>
+                Fill in missing details<small>Claude suggests owners, next steps, amounts and folders</small>
               </button>
               <button type="button" disabled={pulling} onClick={() => { closeMenu(); pull(); }}>
                 {pulling ? "Checking Asana…" : "Sync with Asana"}<small>Match the Asana board: columns, waiting on, owners</small>
@@ -1230,7 +1400,15 @@ function Desk({ me, onSignedOut, theme, onTheme }: { me: Me; onSignedOut: () => 
           <Today
             deals={scoped} me={me} mine={mine} onOpen={(id) => openDeal(id)} onFlip={flip} onDraft={(id) => openDeal(id, true)}
             onAdd={() => setAdding(true)} onSee={(f) => { setFilter(f); setView("all"); }}
-            brief={<Brief stamp={`${mail.synced_at}|${mail.inbox}|${deals.map((d) => d.updated_at).sort().pop() || ""}`} onOpen={(id) => openDeal(id)} onDraft={(id) => openDeal(id, true)} onInbox={() => setView("inbox")} onFail={fail} />}
+            brief={<>{(() => {
+              const thin = scoped.filter((d) => missingOn(d).length > 0).length;
+              return thin > 0 && (
+                <p className="dd-tidy-nudge">
+                  <span>{thin} {thin === 1 ? "deal is" : "deals are"} missing details like an owner, a next step or an amount.</span>
+                  <button type="button" className="dd-btn" onClick={() => setTidying(true)}>Fill them in with Claude</button>
+                </p>
+              );
+            })()}<Brief stamp={`${mail.synced_at}|${mail.inbox}|${deals.map((d) => d.updated_at).sort().pop() || ""}`} onOpen={(id) => openDeal(id)} onDraft={(id) => openDeal(id, true)} onInbox={() => setView("inbox")} onFail={fail} /></>}
           />
         )}
 
@@ -1313,6 +1491,9 @@ function Desk({ me, onSignedOut, theme, onTheme }: { me: Me; onSignedOut: () => 
           onAsk={(id) => { setAskAbout(id); setView("ask"); setOpenId(null); setDraftFor(null); }}
           onSaved={(d, msg) => { put(d); if (msg) { setUndo(null); setNotice(msg); } }}
         />
+      )}
+      {tidying && deals && (
+        <Tidy deals={deals} me={me} onClose={() => setTidying(false)} onSaved={put} onOpen={(id) => { setTidying(false); openDeal(id); }} onAuth={onSignedOut} />
       )}
       {adding && (
         <AddDeal
@@ -1413,6 +1594,10 @@ function DealPanel({ id, me, ids, autoDraft, mailOn, onGo, onClose, onSaved, onA
   const [drafting, setDrafting] = useState(false);
   const [copied, setCopied] = useState("");
   const [threads, setThreads] = useState<MailThread[]>([]);
+  const [followups, setFollowups] = useState<Followup[]>([]);
+  const [callText, setCallText] = useState("");
+  const [callBusy, setCallBusy] = useState(false);
+  const [callSaid, setCallSaid] = useState("");
   const [gmailSaved, setGmailSaved] = useState("");
 
   const fail = useCallback((e: unknown): FieldErrors => {
@@ -1427,8 +1612,8 @@ function DealPanel({ id, me, ids, autoDraft, mailOn, onGo, onClose, onSaved, onA
 
   useEffect(() => {
     let live = true;
-    api<{ deal: Deal; events: DealEvent[]; threads?: MailThread[] }>(`deals/${id}`)
-      .then((r) => { if (live) { setDeal(r.deal); setEvents(r.events); setThreads(r.threads || []); } })
+    api<{ deal: Deal; events: DealEvent[]; threads?: MailThread[]; followups?: Followup[] }>(`deals/${id}`)
+      .then((r) => { if (live) { setDeal(r.deal); setEvents(r.events); setThreads(r.threads || []); setFollowups(r.followups || []); } })
       .catch((e) => live && fail(e));
     return () => { live = false; };
   }, [id, fail]);
@@ -1437,11 +1622,12 @@ function DealPanel({ id, me, ids, autoDraft, mailOn, onGo, onClose, onSaved, onA
     setStatus("saving");
     setError("");
     try {
-      const r = await api<{ deal: Deal; events: DealEvent[]; asana: string }>(`deals/${id}`, "PATCH", patch);
+      const r = await api<{ deal: Deal; events: DealEvent[]; asana: string; docs?: string | null }>(`deals/${id}`, "PATCH", patch);
       setDeal(r.deal);
       setEvents(r.events);
       setStatus("saved");
-      onSaved(r.deal, r.asana === "failed" ? "Saved here, but the Asana card didn't update. Move it by hand." : undefined);
+      const docs = r.docs ? (DOCS_SAID[r.docs] || "").trim() : "";
+      onSaved(r.deal, [r.asana === "failed" ? "Saved here, but the Asana card didn't update. Move it by hand." : "", docs && `${r.deal.company}: ${docs}`].filter(Boolean).join(" ") || undefined);
       return null;
     } catch (e) { return fail(e); }
   }, [id, onSaved, fail]);
@@ -1507,6 +1693,21 @@ function DealPanel({ id, me, ids, autoDraft, mailOn, onGo, onClose, onSaved, onA
     draftBox.current?.scrollIntoView({ block: "center" });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [autoDraft, deal]);
+  async function tick(f: Followup, done: boolean) {
+    setFollowups((all) => all.map((x) => (x.id === f.id ? { ...x, done_at: done ? new Date().toISOString() : null } : x)));
+    try { setFollowups((await api<{ followups: Followup[] }>(`followups/${f.id}/done`, "POST", { done })).followups); } catch (e) { fail(e); }
+  }
+  async function addCall(e: FormEvent) {
+    e.preventDefault();
+    if (!callText.trim() || callBusy) return;
+    setCallBusy(true); setCallSaid("");
+    try {
+      const r = await api<{ added: number; events: DealEvent[]; followups: Followup[] }>(`deals/${id}/call`, "POST", { text: callText });
+      setEvents(r.events); setFollowups(r.followups); setCallText("");
+      setCallSaid(r.added ? `${r.added} follow-${r.added === 1 ? "up" : "ups"} added, and the notes are saved below.` : "Saved as a note. Claude found no follow-ups in it.");
+    } catch (e) { fail(e); }
+    setCallBusy(false);
+  }
   async function saveToGmail() {
     if (!draft) return;
     setGmailSaved("saving");
@@ -1662,6 +1863,31 @@ function DealPanel({ id, me, ids, autoDraft, mailOn, onGo, onClose, onSaved, onA
               </ul>
             </section>
           )}
+
+          <section className="dd-history">
+            <h3>From calls</h3>
+            {followups.length > 0 ? (
+              <ul className="dd-followups">
+                {followups.map((f) => (
+                  <li key={f.id} className={f.done_at ? "dd-followup-done" : ""}>
+                    <label>
+                      <input type="checkbox" checked={Boolean(f.done_at)} onChange={(e) => tick(f, e.target.checked)} />
+                      <span><em className={f.side === "us" ? "dd-new" : "dd-why"}>{f.side === "us" ? "We owe" : "They owe"}</em> {f.text}</span>
+                    </label>
+                    <span className="dd-small dd-muted">{f.title || "Call"}{f.held_at ? `, ${ago(f.held_at)}` : ""}</span>
+                  </li>
+                ))}
+              </ul>
+            ) : <p className="dd-small dd-muted">{me.calls ? "Nothing promised on a call for this deal yet. New calls are read every hour." : "Paste notes from a call and Claude will pull out who promised what."}</p>}
+            <details className="dd-callnotes">
+              <summary className="dd-link">Paste call notes</summary>
+              <form onSubmit={addCall} className="dd-note">
+                <textarea className="dd-input" rows={4} placeholder={`Notes or a summary from a call with ${deal.company}`} aria-label="Call notes" value={callText} onChange={(e) => setCallText(e.target.value)} />
+                <button type="submit" className="dd-btn" disabled={callBusy || callText.trim().length < 20}>{callBusy ? "Reading…" : "Add follow-ups from these notes"}</button>
+              </form>
+            </details>
+            {callSaid && <p className="dd-notice" role="status">{callSaid}</p>}
+          </section>
 
           <section className="dd-history">
             <h3>Notes and history</h3>
