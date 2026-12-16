@@ -860,9 +860,7 @@ function Capital({ me, deals, onOpenDeal, onAsk, onAuth }: { me: Me; deals: Deal
         </section>
       )}
 
-      {mode === "pipeline" && (data.requests.length === 0 ? (
-        <div className="dd-empty"><p>No capital requests yet.</p><p className="dd-muted">New funding applications from the website land here on their own. Log anything else with "New request".</p></div>
-      ) : (
+      {mode === "pipeline" && (
         <div className="dd-cap-board">
           {CAP_STEPS.map((step) => {
             const list = step === "sent" ? by("sent").filter(recent).reverse() : by(step);
@@ -891,12 +889,16 @@ function Capital({ me, deals, onOpenDeal, onAsk, onAuth }: { me: Me; deals: Deal
                     </button>
                   );
                 })}
-                {list.length === 0 && <p className="dd-small dd-muted dd-cap-none">Nothing here.</p>}
+                {list.length === 0 && (
+                  <p className="dd-small dd-muted dd-cap-none">
+                    {step === "requested" && data.requests.length === 0 ? "New funding applications from the website land here on their own. Log anything else with New request." : "Nothing here."}
+                  </p>
+                )}
               </section>
             );
           })}
         </div>
-      ))}
+      )}
 
       {mode === "clients" && <CapitalClients requests={data.requests} asks={asks} onOpen={setOpenId} onDeal={onOpenDeal} />}
 
