@@ -254,3 +254,18 @@ test("new applications land on the desk complete: contact, ask, amount and their
   assert.equal(await syncCard(db, CARD, "Website", { extra: { contact_name: "Someone Else" } }), "unchanged");
   assert.equal((await listDeals(db))[0].contact_name, "Lena Example");
 });
+
+test("the brief: a company already on the desk is never called new, even a live client", async () => {
+  const db = testDb();
+  const noun = await createDeal(db, { company: "Noun", stage: "live" }, ME);
+  const elaa = await createDeal(db, { company: "ELAA the Label", stage: "proposal" }, ME);
+  const row = (id, over) => ({ mailbox: ME, thread_id: id, direct: 1, recurring: 0, last_from_me: 0, needs_reply: 1, from_name: "Kimm", from_email: "kimm@books.example", last_at: daysBack(0), guess_why: "why", guess_deal_id: null, guess_company: null, ...over });
+  const brief = buildBrief(await listDeals(db), [], [
+    row("a", { guess: "deal", guess_company: "Noun" }),                       // Claude named it but didn't point at the deal
+    row("b", { guess: "existing", guess_deal_id: noun.id, guess_company: "Noun Naturals" }),
+    row("c", { guess: "existing", guess_deal_id: elaa.id }),
+    row("d", { guess: "deal", guess_company: "Brand New Co" }),
+  ], ME);
+  assert.deepEqual(brief.map((i) => [i.kind, i.company, i.deal_id === null]), [["new", "Brand New Co", true], ["about", "Noun", false], ["about", "Noun", false], ["about", "ELAA the Label", false]]);
+  assert.ok(brief.filter((i) => i.kind === "about").every((i) => i.text.includes("isn't on the deal yet")));
+});

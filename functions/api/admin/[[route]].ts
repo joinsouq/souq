@@ -35,6 +35,7 @@ import { listDeals, getDeal, createDeal, updateDeal, addNote, logEvent, syncCard
 import { listPipelineCards, askClaude, askClaudeChat, getTask, taskComments, saveDoc } from "../../_lib/services.js";
 import { mirrorToAsana, sendDocsRequest, checkMail, checkCalls, callsOn, addCallNotes, filesFor, folderCandidates, suggestFor } from "../../_lib/deskwork.js";
 import { listOpenFollowups, listDealFollowups, doneFollowup } from "../../_lib/calls.js";
+import { docSlotsFor } from "../../../artifacts/souq-capital/src/intake/forms.js";
 import { filesToBlocks, loadSkill, type Block } from "../../_lib/underwrite.js";
 import { ChatError, cleanMessages, driveRef, readable, folderGuess, pickPrompt, parsePick, parseSkill, isSkill, withSkill, SKILLS, filesToOpen, clientPack, allClientsPack, chatSystem, type DocFile, type SkillName } from "../../_lib/chat.js";
 import {
@@ -114,7 +115,8 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
         console.warn("deal desk: sign-in refused", user.email);
         return json(403, { error: `${user.email} doesn't have access to the Deal Desk. Sign in with your Souq email.` });
       }
-      return json(200, { email: user.email, team }, { "set-cookie": sessionCookie(await newSession(user.email, secret)) });
+      // The same answer "me" gives, so the desk knows about Gmail and calls straight after signing in, not only after a reload.
+      return json(200, { email: user.email, team, mail: await mailStatus(env.DB, user.email, Boolean(mail)), calls: callsOn() }, { "set-cookie": sessionCookie(await newSession(user.email, secret)) });
     }
     if (head === "logout" && method === "POST") return json(200, { ok: true }, { "set-cookie": sessionCookie("") });
 
@@ -257,7 +259,14 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
         const read = await filesToBlocks(opened, "", { binary: 14 * 1024 * 1024, text: 300_000 });
         skipped = read.skipped;
         opened = opened.filter((f) => !skipped.some((s) => s.startsWith(f.name)));
-        lead.push({ type: "text", text: clientPack(deal, events, emails, asana, files, today) }, ...read.blocks);
+        // The documents Souq asks this kind of client for, so "what's still missing?" has something to check the folder against.
+        const path = deal.kind === "3pl" ? "3pl" : deal.kind === "accelerator" ? "accelerator" : deal.kind === "capital" ? "funding" : null;
+        const checklist = path ? docSlotsFor(path).map((d) => `- ${d.label}${d.required ? " (required)" : " (optional)"}`) : [];
+        const asked = [
+          checklist.length ? `<documents_souq_asks_for kind="${path}">\n${checklist.join("\n")}\n</documents_souq_asks_for>` : "",
+          deal.docs_sent_at ? `<document_request>Their upload link was emailed to them on ${deal.docs_sent_at.slice(0, 10)}. Uploads land in the Documents subfolder of their Drive folder.</document_request>` : checklist.length ? "<document_request>Their upload link has not been emailed to them yet.</document_request>" : "",
+        ].filter(Boolean).join("\n\n");
+        lead.push({ type: "text", text: [clientPack(deal, events, emails, asana, files, today), asked].filter(Boolean).join("\n\n") }, ...read.blocks);
         system = chatSystem(me, deal.company, opened.map((f) => f.path), skipped);
         if (skill) {
           const text = await loadSkill(skill).catch((e) => { console.error("chat: skill load failed", skill, e); return null; });

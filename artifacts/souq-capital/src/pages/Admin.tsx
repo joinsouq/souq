@@ -696,6 +696,8 @@ type TidyResult = {
   suggestions: { field: TidyField; value: string | number; why: string }[];
   folders: { id: string; name: string; url: string; why: string }[];
 };
+/** Pipeline order with New first; live clients come after the open pipeline. */
+const stageRank = (s: Stage) => { const n = ASK_STAGES.indexOf(s); return n < 0 ? ASK_STAGES.length : n; };
 const hasFolder = (d: Deal) => /drive\.google\.com\/drive\/(u\/\d+\/)?folders\//.test(d.drive_url || "");
 
 function Tidy({ deals, me, onClose, onSaved, onOpen, onAuth }: {
@@ -703,7 +705,7 @@ function Tidy({ deals, me, onClose, onSaved, onOpen, onAuth }: {
 }) {
   // The list is fixed when the screen opens, so rows don't jump about as they're filled in.
   const [rows] = useState(() => deals.filter((d) => missingOn(d).length > 0 || (!isClosedStage(d.stage) && !hasFolder(d)))
-    .sort((a, b) => ASK_STAGES.indexOf(a.stage) - ASK_STAGES.indexOf(b.stage) || a.company.localeCompare(b.company)).map((d) => d.id));
+    .sort((a, b) => stageRank(a.stage) - stageRank(b.stage) || a.company.localeCompare(b.company)).map((d) => d.id));
   const [got, setGot] = useState<Record<string, TidyResult | "loading" | "failed">>({});
   const [skipped, setSkipped] = useState<Record<string, boolean>>({});
   const [running, setRunning] = useState(false);

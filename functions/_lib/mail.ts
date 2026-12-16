@@ -693,6 +693,7 @@ type BriefFollowup = { id: number; deal_id: string; title: string | null; held_a
 
 export function buildBrief(deals: BriefDeal[], linked: ThreadRow[], inbox: ThreadRow[], me: string, now = Date.now(), followups: BriefFollowup[] = []): BriefItem[] {
   const open = new Map(deals.filter((d) => !["live", "passed", "rejected"].includes(d.stage)).map((d) => [d.id, d]));
+  const onDesk = deals.filter((d) => d.stage !== "passed" && d.stage !== "rejected");
   const items: BriefItem[] = [];
   const mineFirst = (a: BriefItem, b: BriefItem) => Number(b.mine) - Number(a.mine) || String(b.at).localeCompare(String(a.at));
   const said = new Set<string>(); // one line per deal and kind, from its most recent thread
@@ -732,7 +733,10 @@ export function buildBrief(deals: BriefDeal[], linked: ThreadRow[], inbox: Threa
   }
   for (const t of inbox) {
     if (t.mailbox !== me || inboxPlace(t) !== "reply" || (t.guess !== "deal" && t.guess !== "existing")) continue;
-    const about = t.guess === "existing" && t.guess_deal_id ? open.get(t.guess_deal_id) : undefined;
+    // A company that's already on the desk is never "new", whatever stage it's at: live clients count too, and so
+    // does one Claude named without pointing at its deal.
+    const named = nameKey(t.guess_company || "");
+    const about = (t.guess_deal_id ? onDesk.find((d) => d.id === t.guess_deal_id) : undefined) || (named.length >= 4 ? onDesk.find((d) => nameKey(d.company) === named) : undefined);
     const company = about?.company || t.guess_company || t.from_name || t.from_email || "Someone new";
     items.push({
       kind: about ? "about" : "new", deal_id: about?.id || null, company, thread_id: t.thread_id, mailbox: t.mailbox, at: t.last_at, mine: true, detail: t.guess_why,
