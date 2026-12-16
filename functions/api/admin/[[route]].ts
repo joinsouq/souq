@@ -23,6 +23,8 @@
 //   GET   capital            every capital request, the totals, and capital deals with no request yet
 //   POST  capital            log a request (body: { deal_id, title, amount, kind, purpose, sheet_url, notes })
 //   PATCH capital/:id        edit it, or move it: requested > diligence > approved > sent, or declined
+//   GET   capital/:id/emails the client's own emails, for the request panel
+//   POST  capital/skip       set aside a money ask spotted in email (body: { mailbox, thread_id })
 //   POST  chat/sources       what Claude can see for one client: Drive files, Asana card, emails (body: { deal_id })
 //   POST  chat               ask Claude about one client, or across all (body: { deal_id | null, messages, keep })
 //   POST  import-asana       bring the desk in line with Asana's Customer Pipeline: add
@@ -39,7 +41,7 @@ import { listPipelineCards, askClaude, askClaudeChat, getTask, taskComments, sav
 import { mirrorToAsana, sendDocsRequest, checkMail, checkCalls, callsOn, addCallNotes, filesFor, folderCandidates, suggestFor } from "../../_lib/deskwork.js";
 import { listOpenFollowups, listDealFollowups, doneFollowup } from "../../_lib/calls.js";
 import { docSlotsFor } from "../../../artifacts/souq-capital/src/intake/forms.js";
-import { CapitalError, approverList, canDecide, createRequest, updateRequest, listRequests, listDealRequests, capitalTotals, requestLines } from "../../_lib/capital.js";
+import { CapitalError, approverList, canDecide, createRequest, updateRequest, listRequests, listDealRequests, capitalTotals, requestLines, listMoneyAsks, settleMoneyAsk, clientEmails } from "../../_lib/capital.js";
 import { filesToBlocks, loadSkill, type Block } from "../../_lib/underwrite.js";
 import { ChatError, cleanMessages, driveRef, readable, folderGuess, pickPrompt, parsePick, parseSkill, isSkill, withSkill, SKILLS, filesToOpen, clientPack, allClientsPack, chatSystem, type DocFile, type SkillName } from "../../_lib/chat.js";
 import {
@@ -151,15 +153,31 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
       // Who may approve, decline and mark money sent. Not set: everyone on the desk. Only people on the desk ever count.
       const approvers = approverList(env.CAPITAL_APPROVERS).filter((e) => team.includes(e));
       if (!id && method === "GET") {
-        const [requests, deals] = await Promise.all([listRequests(db), listDeals(db)]);
+        const [requests, deals, asks] = await Promise.all([listRequests(db), listDeals(db), listMoneyAsks(db).catch(() => [])]);
         const has = new Set(requests.map((r) => r.deal_id));
         return json(200, {
-          requests, totals: capitalTotals(requests), can_decide: canDecide(me, approvers), approvers,
+          requests, totals: capitalTotals(requests), can_decide: canDecide(me, approvers), approvers, asks,
           // Funding deals that are open on the desk and have no request logged yet.
           unstarted: deals.filter((d) => d.kind === "capital" && !["passed", "rejected", "live"].includes(d.stage) && !has.has(d.id)).map((d) => ({ id: d.id, company: d.company, amount: d.amount, stage: d.stage, ask: d.ask })),
         });
       }
-      if (!id && method === "POST") return json(201, { request: await createRequest(db, body as { deal_id: string }, me) });
+      if (!id && method === "POST") {
+        const request = await createRequest(db, body as { deal_id: string }, me);
+        // Logged from an email: that ask is settled, so it leaves the "Spotted in email" list.
+        const from = (body as { from_thread?: { mailbox?: string; thread_id?: string } }).from_thread;
+        if (from?.mailbox && from.thread_id) await settleMoneyAsk(db, from.mailbox, from.thread_id, `${request.title} (logged)`).catch(() => {});
+        return json(201, { request });
+      }
+      if (id === "skip" && method === "POST") {
+        const b = body as { mailbox?: string; thread_id?: string };
+        await settleMoneyAsk(db, String(b.mailbox || ""), String(b.thread_id || ""), "set aside");
+        return json(200, { ok: true });
+      }
+      if (id && route[2] === "emails" && method === "GET") {
+        const r = await db.prepare("SELECT deal_id FROM capital_requests WHERE id = ?").bind(id).first<{ deal_id: string }>();
+        if (!r) return json(404, { error: "That request isn't there any more." });
+        return json(200, { emails: await clientEmails(db, r.deal_id) });
+      }
       if (id && method === "PATCH") return json(200, { request: await updateRequest(db, id, body, me, approvers) });
     }
 

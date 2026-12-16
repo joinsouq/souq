@@ -405,8 +405,8 @@ export const dealThreadsToRead = async (db: Db, mailbox: string, limit = 8, now 
     "SELECT * FROM mail_threads WHERE mailbox = ? AND state = 'deal' AND deal_id IS NOT NULL AND history_id IS NOT NULL AND last_at >= ? AND (read_hid IS NULL OR read_hid <> history_id) ORDER BY last_at DESC LIMIT ?",
   ).bind(mailbox.toLowerCase(), windowStart(now), limit).all<ThreadRow>()).results;
 export const saveReading = (db: Db, mailbox: string, row: Pick<ThreadRow, "thread_id" | "history_id">, r: Reading) =>
-  db.prepare("UPDATE mail_threads SET gist = ?, owe = ?, owe_side = ?, read_hid = ? WHERE mailbox = ? AND thread_id = ?")
-    .bind(r.gist, r.owe, r.owe ? r.side : null, row.history_id, mailbox.toLowerCase(), row.thread_id).run();
+  db.prepare("UPDATE mail_threads SET gist = ?, owe = ?, owe_side = ?, money_amount = ?, money_what = ?, read_hid = ? WHERE mailbox = ? AND thread_id = ?")
+    .bind(r.gist, r.owe, r.owe ? r.side : null, r.money?.amount ?? null, r.money?.what ?? null, row.history_id, mailbox.toLowerCase(), row.thread_id).run();
 /** Someone on the team says the outstanding item is handled. It's remembered so the next read doesn't raise it again. */
 export async function clearOwe(db: Db, mailbox: string, threadId: string) {
   const row = await db.prepare("SELECT deal_id FROM mail_threads WHERE mailbox = ? AND thread_id = ? AND state = 'deal'").bind(mailbox.toLowerCase(), threadId).first<{ deal_id: string | null }>();
@@ -598,7 +598,8 @@ export function guessPrompt(threads: Judged[], deals: { company: string }[], own
 
 /** Every {...} in Claude's answer that parses, so a reply that was cut off still yields everything before the cut. */
 function* objects(text: string): Generator<Record<string, unknown>> {
-  for (const m of String(text || "").matchAll(/\{[^{}]*\}/g)) {
+  // Top-level objects, which may hold one level of nested ones (a reading's "money" ask).
+  for (const m of String(text || "").matchAll(/\{(?:[^{}]|\{[^{}]*\})*\}/g)) {
     try { const o = JSON.parse(m[0]); if (o && typeof o === "object") yield o as Record<string, unknown>; } catch { /* one unreadable entry doesn't spoil the rest */ }
   }
 }
@@ -624,8 +625,8 @@ export function parseGuesses(text: string, count: number, dealIds: string[] = []
 // ---- Claude's read of the emails on a deal ---------------------------------------------
 
 /** Where a linked thread stands, and the one thing still outstanding on it, if any. */
-export type Reading = { gist: string | null; owe: string | null; side: "us" | "them" | null };
-type Linked = Judged & { company: string; owe_done?: string | null };
+export type Reading = { gist: string | null; owe: string | null; side: "us" | "them" | null; money?: { amount: number | null; what: string } | null };
+type Linked = Judged & { company: string; owe_done?: string | null; money_done?: string | null };
 
 export function readPrompt(threads: Linked[], owner: string): { system: string; user: string } {
   return {
@@ -635,13 +636,24 @@ export function readPrompt(threads: Linked[], owner: string): { system: string; 
       `- "gist": one plain sentence, twenty words or fewer, on where the conversation stands right now.`,
       '- "owe": the single most important thing still outstanding, as a short action, or null when nothing is. Something is outstanding when one side said they would send or do it, or the other side asked for it, and the messages don\'t show it done. Examples: "Send the signed contract", "Answer their question about shipping rates", "Upload the last three bank statements". Never invent one: if the thread is settled, a thank-you, or just information, it is null.',
       '- "side": who has to do it. "us" when Souq owes it, "them" when the company does. null when "owe" is null.',
-      'If a thread lists something as already handled, do not raise that item again.',
+      '- "money": when THEM asks Souq for funding in this thread (a first round, a draw, an advance against a purchase order, invoices or payroll) and the ask is still open, {"amount": <whole dollars as a number, or null if no figure is given>, "what": "<what it would pay for, in eight words or fewer>"}. Otherwise null. Souq offering terms, past funding being discussed, or THEM paying Souq is not an ask.',
+      'If a thread lists something as already handled, do not raise that item again. The same goes for a money ask listed as already logged, unless the thread now asks for something different.',
       UNTRUSTED,
-      'Reply with only a JSON array, one object per thread, in the same order: {"i": <thread number>, "gist": "<sentence>", "owe": "<action>" or null, "side": "us"|"them"|null}.',
+      'Reply with only a JSON array, one object per thread, in the same order: {"i": <thread number>, "gist": "<sentence>", "owe": "<action>" or null, "side": "us"|"them"|null, "money": {"amount": <number>|null, "what": "<words>"} or null}.',
     ].join("\n"),
     user: threads.map((t, i) =>
-      `<thread i="${i}">\nCompany: ${t.company}\n${t.owe_done ? `Already handled: ${t.owe_done}\n` : ""}${shown(t, owner)}\n</thread>`).join("\n"),
+      `<thread i="${i}">\nCompany: ${t.company}\n${t.owe_done ? `Already handled: ${t.owe_done}\n` : ""}${t.money_done ? `Money ask already logged: ${t.money_done}\n` : ""}${shown(t, owner)}\n</thread>`).join("\n"),
   };
+}
+
+/** A money ask from a reading: dollars (or none given) and what for. Anything unclear is no ask. */
+function moneyAsk(m: unknown): { amount: number | null; what: string } | null {
+  if (!m || typeof m !== "object") return null;
+  const o = m as { amount?: unknown; what?: unknown };
+  const what = line(o.what, 120);
+  if (!what) return null;
+  const n = typeof o.amount === "number" ? o.amount : typeof o.amount === "string" ? Number(o.amount.replace(/[$,\s]/g, "")) : NaN;
+  return { amount: Number.isFinite(n) && n > 0 && n <= 1e11 ? Math.round(n) : null, what };
 }
 
 export function parseReadings(text: string, count: number): (Reading | null)[] {
@@ -651,7 +663,7 @@ export function parseReadings(text: string, count: number): (Reading | null)[] {
     const owe = g.owe == null || /^(null|none|nothing|n\/a)$/i.test(String(g.owe).trim()) ? null : line(g.owe, 160);
     const side = g.side === "us" || g.side === "them" ? g.side : null;
     // An outstanding item nobody is named for can't be chased: it's left out.
-    out[g.i] = { gist: line(g.gist, 200), owe: owe && side ? owe : null, side: owe && side ? side : null };
+    out[g.i] = { gist: line(g.gist, 200), owe: owe && side ? owe : null, side: owe && side ? side : null, money: moneyAsk(g.money) };
   }
   return out;
 }

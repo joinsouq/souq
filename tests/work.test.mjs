@@ -9,8 +9,8 @@ import { DatabaseSync } from "node:sqlite";
 import { createDeal, getDeal, listDeals, syncCard, cleanInput, docsRequest, uploadLinkFrom, setDealMeta, SENT_MARK } from "../functions/_lib/deals.ts";
 import { noteText, callPrompt, parseCall, saveCallRead, listOpenFollowups, listDealFollowups, doneFollowup, syncCalls, CallsError } from "../functions/_lib/calls.ts";
 import { gaps, tidyPrompt, parseSuggestions } from "../functions/_lib/tidy.ts";
-import { buildBrief } from "../functions/_lib/mail.ts";
-import { createRequest, updateRequest, listRequests, listDealRequests, capitalTotals, requestLines, approverList, canDecide, CapitalError } from "../functions/_lib/capital.ts";
+import { buildBrief, readPrompt, parseReadings, saveReading } from "../functions/_lib/mail.ts";
+import { createRequest, updateRequest, listRequests, listDealRequests, capitalTotals, requestLines, approverList, canDecide, CapitalError, listMoneyAsks, settleMoneyAsk, clientEmails } from "../functions/_lib/capital.ts";
 
 const ME = "amna@joinsouq.com";
 const AHMAD = "ahmad@souq.capital";
@@ -19,7 +19,7 @@ const TEAM = [ME, AHMAD];
 function testDb() {
   const sqlite = new DatabaseSync(":memory:");
   sqlite.exec("PRAGMA foreign_keys = ON");
-  for (const f of ["0001_deal_desk.sql", "0002_mail.sql", "0003_mail_relevance.sql", "0004_mail_reading.sql", "0005_followups.sql", "0006_capital.sql"]) sqlite.exec(readFileSync(new URL(`../migrations/${f}`, import.meta.url), "utf8"));
+  for (const f of ["0001_deal_desk.sql", "0002_mail.sql", "0003_mail_relevance.sql", "0004_mail_reading.sql", "0005_followups.sql", "0006_capital.sql", "0007_capital_mail.sql"]) sqlite.exec(readFileSync(new URL(`../migrations/${f}`, import.meta.url), "utf8"));
   const stmt = (sql, values = []) => ({
     bind: (...v) => stmt(sql, v),
     first: async () => sqlite.prepare(sql).get(...values) ?? null,
@@ -375,4 +375,42 @@ test("capital: the totals, and what Claude is told about a client's requests", a
   r = await updateRequest(db, r.id, { status: "approved", amount_approved: 75000 }, ME, []);
   r = await updateRequest(db, r.id, { status: "sent", sent_on: "2026-12-15" }, ME, [], "2026-12-16");
   assert.match(requestLines([r])[0], /^- \d{4}-\d{2}-\d{2} first application for services: "HPDC payroll", asked \$100,000\. Money sent at \$75,000, \$75,000 sent on 2026-12-15\.$/);
+});
+
+// ---- money asks spotted in email ---------------------------------------------------------------
+
+test("capital mail: Claude is asked to spot money asks, and its answer is read carefully", () => {
+  const p = readPrompt([{ thread_id: "t", company: "Veiled", money_done: "Spring PO (logged)", text: "Can you fund 40k?" }], ME);
+  assert.match(p.system, /"money": when THEM asks Souq for funding/);
+  assert.match(p.user, /Money ask already logged: Spring PO \(logged\)/);
+  const r = parseReadings(JSON.stringify([
+    { i: 0, gist: "Wants a draw.", owe: null, side: null, money: { amount: "$40,000", what: "Spring purchase order" } },
+    { i: 1, gist: "No ask.", owe: null, side: null, money: null },
+    { i: 2, gist: "Vague.", owe: null, side: null, money: { amount: "lots", what: "Payroll for March" } },
+    { i: 3, gist: "Empty.", owe: null, side: null, money: { amount: 5000, what: "" } },
+  ]), 4);
+  assert.deepEqual(parseReadings('[{"i":0,"gist":"a","owe":null,"side":null,"money":{"amount":5000,"what":"PO"}},{"i":1,"gist":"cut', 2).map((x) => x && x.money), [{ amount: 5000, what: "PO" }, null], "cut off after a nested ask: what came before still counts");
+  assert.deepEqual(r.map((x) => x.money), [{ amount: 40000, what: "Spring purchase order" }, null, { amount: null, what: "Payroll for March" }, null]);
+});
+
+test("capital mail: asks show on the Capital tab until they're logged or set aside", async () => {
+  const db = testDb();
+  const veiled = await createDeal(db, { company: "Veiled", kind: "capital", stage: "live" }, ME);
+  const parked = await createDeal(db, { company: "Old Co", kind: "capital", stage: "passed" }, ME);
+  await db.prepare("INSERT INTO mailboxes (email, token, connected_at) VALUES (?, 'x', 'x')").bind(ME).run();
+  const row = (thread, deal, last) => db.prepare("INSERT INTO mail_threads (mailbox, thread_id, history_id, subject, from_name, from_email, people, snippet, last_at, last_from_me, messages, state, deal_id, updated_at) VALUES (?, ?, 'h1', ?, 'Founder', 'f@x.example', '[]', '', ?, 0, 1, 'deal', ?, 'x')").bind(ME, thread, `Re: ${thread}`, last, deal).run();
+  await row("a", veiled.id, "2026-12-15T10:00:00Z"); await row("b", veiled.id, "2026-12-16T10:00:00Z"); await row("c", parked.id, "2026-12-16T11:00:00Z");
+  await saveReading(db, ME, { thread_id: "a", history_id: "h1" }, { gist: "Asked for a draw.", owe: null, side: null, money: { amount: 40000, what: "Spring purchase order" } });
+  await saveReading(db, ME, { thread_id: "b", history_id: "h1" }, { gist: "Payroll ask.", owe: "Send the term sheet", side: "us", money: { amount: null, what: "March payroll" } });
+  await saveReading(db, ME, { thread_id: "c", history_id: "h1" }, { gist: "Old.", owe: null, side: null, money: { amount: 1, what: "x" } });
+  let asks = await listMoneyAsks(db);
+  assert.deepEqual(asks.map((a) => [a.thread_id, a.company, a.amount, a.what]), [["b", "Veiled", null, "March payroll"], ["a", "Veiled", 40000, "Spring purchase order"]], "newest first, passed clients left out");
+
+  await settleMoneyAsk(db, ME, "a", "Spring PO (logged)");
+  await settleMoneyAsk(db, ME.toUpperCase(), "b", "set aside");
+  assert.deepEqual(await listMoneyAsks(db), []);
+  const t = await db.prepare("SELECT money_done, money_what FROM mail_threads WHERE thread_id = 'a'").first();
+  assert.deepEqual([t.money_done, t.money_what], ["Spring PO (logged)", null], "remembered so it isn't raised again");
+  await assert.rejects(settleMoneyAsk(db, ME, "nope", "x"), (e) => e instanceof CapitalError && e.status === 404);
+  assert.deepEqual((await clientEmails(db, veiled.id)).map((e) => [e.thread_id, e.owe]), [["b", "Send the term sheet"], ["a", null]]);
 });

@@ -189,3 +189,31 @@ export function capitalTotals(rows: Pick<CapitalRequest, "status" | "amount" | "
 export const requestLines = (rows: CapitalRequest[]) =>
   rows.map((r) => `- ${r.requested_at.slice(0, 10)} ${r.kind === "application" ? "first application" : "draw"} for ${r.purpose}: "${r.title}", asked ${usd(r.amount)}. ${CAPITAL_LABEL[r.status]}` +
     (r.status === "approved" || r.status === "sent" ? ` at ${usd(r.amount_approved)}` : "") + (r.status === "sent" ? `, ${usd(r.amount_sent)} sent on ${r.sent_on}` : "") + (r.status === "declined" && r.decline_reason ? `: ${r.decline_reason}` : "") + ".");
+
+// ---- Money asks spotted in email --------------------------------------------------------
+
+export type MoneyAsk = {
+  mailbox: string; thread_id: string; deal_id: string; company: string; subject: string | null; from_name: string | null;
+  last_at: string | null; amount: number | null; what: string; gist: string | null;
+};
+
+/** Open money asks Claude found in clients' emails, newest first. Notes on a deal's linked emails are team-visible. */
+export const listMoneyAsks = async (db: Db) =>
+  (await db.prepare(
+    "SELECT t.mailbox, t.thread_id, t.deal_id, d.company AS company, t.subject, t.from_name, t.last_at, t.money_amount AS amount, t.money_what AS what, t.gist " +
+    "FROM mail_threads t JOIN deals d ON d.id = t.deal_id WHERE t.state = 'deal' AND t.money_what IS NOT NULL AND d.stage NOT IN ('passed', 'rejected') " +
+    "ORDER BY t.last_at DESC LIMIT 50",
+  ).all<MoneyAsk>()).results;
+
+/** The ask is handled (logged as a request, or dismissed). It's remembered so the next read doesn't raise it again. */
+export async function settleMoneyAsk(db: Db, mailbox: string, threadId: string, label: string) {
+  const row = await db.prepare("SELECT money_what FROM mail_threads WHERE mailbox = ? AND thread_id = ? AND state = 'deal'").bind(String(mailbox).toLowerCase(), String(threadId)).first<{ money_what: string | null }>();
+  if (!row) throw new CapitalError(404, "That email isn't on a client any more.");
+  await db.prepare("UPDATE mail_threads SET money_done = ?, money_amount = NULL, money_what = NULL WHERE mailbox = ? AND thread_id = ?")
+    .bind(`${label || row.money_what || "money ask"}`.slice(0, 200), String(mailbox).toLowerCase(), String(threadId)).run();
+}
+
+/** A client's own emails, for the request panel: linked threads, newest first. */
+export const clientEmails = async (db: Db, dealId: string) =>
+  (await db.prepare("SELECT mailbox, thread_id, subject, from_name, last_at, gist, owe, owe_side FROM mail_threads WHERE deal_id = ? AND state = 'deal' ORDER BY last_at DESC LIMIT 6").bind(dealId)
+    .all<{ mailbox: string; thread_id: string; subject: string | null; from_name: string | null; last_at: string | null; gist: string | null; owe: string | null; owe_side: string | null }>()).results;

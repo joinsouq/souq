@@ -263,8 +263,9 @@ The Capital tab tracks every request for money from the ask to the wire: a brand
 - **Who can decide.** Anyone on the desk can log a request and start due diligence. To limit approving, declining and marking money sent to named people, set `CAPITAL_APPROVERS` to their sign-in emails, comma separated: `npx wrangler pages secret put CAPITAL_APPROVERS --project-name souqweb`. Leave it unset and everyone on the desk can decide. Only emails that are also in `ADMIN_EMAILS` count.
 - **Their own workbook.** Each request can carry a link to the client's request sheet (the model with costs, revenue and profit share). The numbers stay in that sheet; the desk holds the status, the amounts asked, approved and sent, and the dates.
 - **Ask** knows a client's requests and where each one stands, so due diligence on a draw can run there with the underwriting skill.
+- **Spotted in email.** When Claude reads a client's emails (in any connected Gmail) it also notes whether they are asking Souq for money, how much and for what. Those asks show at the top of the Capital tab, to log as a request in one click or set aside. Each request also lists the emails with that client. Safeer connects his own Gmail from the Capital tab or the Inbox; only he can approve that with Google.
 
-Table: `capital_requests` (migration `0006_capital.sql`).
+Table: `capital_requests` (migration `0006_capital.sql`). Money asks live on `mail_threads` (migration `0007_capital_mail.sql`).
 
 ## Viktor in Slack
 

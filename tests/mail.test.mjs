@@ -24,7 +24,7 @@ const TEAM_DOMAINS = ["joinsouq.com", "souq.capital"];
 function testDb() {
   const sqlite = new DatabaseSync(":memory:");
   sqlite.exec("PRAGMA foreign_keys = ON");
-  for (const f of ["0001_deal_desk.sql", "0002_mail.sql", "0003_mail_relevance.sql", "0004_mail_reading.sql", "0005_followups.sql", "0006_capital.sql"]) sqlite.exec(readFileSync(new URL(`../migrations/${f}`, import.meta.url), "utf8"));
+  for (const f of ["0001_deal_desk.sql", "0002_mail.sql", "0003_mail_relevance.sql", "0004_mail_reading.sql", "0005_followups.sql", "0006_capital.sql", "0007_capital_mail.sql"]) sqlite.exec(readFileSync(new URL(`../migrations/${f}`, import.meta.url), "utf8"));
   const stmt = (sql, values = []) => ({
     bind: (...v) => stmt(sql, v),
     first: async () => sqlite.prepare(sql).get(...values) ?? null,
@@ -538,13 +538,13 @@ test("deal emails: Claude is asked where each stands and what is outstanding", (
   assert.match(user, /Company: Hearthy\nFrom: Riaz <riaz@hearthyfoods\.com>\nSubject: Docs\nLatest message is from: Amna\nPreview: preview only/);
 
   assert.deepEqual(parseReadings('[{"i":0,"gist":"They agreed the quote and want the contract.","owe":"Send the signed contract","side":"us"},{"i":1,"gist":"Waiting on their statements.","owe":"Upload three bank statements","side":"them"}]', 2), [
-    { gist: "They agreed the quote and want the contract.", owe: "Send the signed contract", side: "us" },
-    { gist: "Waiting on their statements.", owe: "Upload three bank statements", side: "them" },
+    { gist: "They agreed the quote and want the contract.", owe: "Send the signed contract", side: "us", money: null },
+    { gist: "Waiting on their statements.", owe: "Upload three bank statements", side: "them", money: null },
   ]);
   assert.deepEqual(parseReadings('[{"i":0,"gist":"Settled.","owe":null,"side":null},{"i":1,"gist":"x","owe":"Something","side":"nobody"}]', 2), [
-    { gist: "Settled.", owe: null, side: null }, { gist: "x", owe: null, side: null },
+    { gist: "Settled.", owe: null, side: null, money: null }, { gist: "x", owe: null, side: null, money: null },
   ], "an item with nobody named for it is dropped");
-  assert.deepEqual(parseReadings('[{"i":0,"gist":"ok","owe":"none","side":"us"},{"i":1,"gi', 2), [{ gist: "ok", owe: null, side: null }, null], "cut off: what came before still counts");
+  assert.deepEqual(parseReadings('[{"i":0,"gist":"ok","owe":"none","side":"us"},{"i":1,"gi', 2), [{ gist: "ok", owe: null, side: null, money: null }, null], "cut off: what came before still counts");
   assert.deepEqual(parseReadings("no", 1), [null]);
 });
 
