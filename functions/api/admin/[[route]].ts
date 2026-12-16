@@ -20,6 +20,9 @@
 //   POST  threads/:id/mute   never show me this sender again
 //   POST  threads/:id/done   the outstanding item on a linked email is handled (body: { mailbox })
 //   GET   brief              what needs someone today, from what Claude read in the emails
+//   GET   capital            every capital request, the totals, and capital deals with no request yet
+//   POST  capital            log a request (body: { deal_id, title, amount, kind, purpose, sheet_url, notes })
+//   PATCH capital/:id        edit it, or move it: requested > diligence > approved > sent, or declined
 //   POST  chat/sources       what Claude can see for one client: Drive files, Asana card, emails (body: { deal_id })
 //   POST  chat               ask Claude about one client, or across all (body: { deal_id | null, messages, keep })
 //   POST  import-asana       bring the desk in line with Asana's Customer Pipeline: add
@@ -36,6 +39,7 @@ import { listPipelineCards, askClaude, askClaudeChat, getTask, taskComments, sav
 import { mirrorToAsana, sendDocsRequest, checkMail, checkCalls, callsOn, addCallNotes, filesFor, folderCandidates, suggestFor } from "../../_lib/deskwork.js";
 import { listOpenFollowups, listDealFollowups, doneFollowup } from "../../_lib/calls.js";
 import { docSlotsFor } from "../../../artifacts/souq-capital/src/intake/forms.js";
+import { CapitalError, approverList, canDecide, createRequest, updateRequest, listRequests, listDealRequests, capitalTotals, requestLines } from "../../_lib/capital.js";
 import { filesToBlocks, loadSkill, type Block } from "../../_lib/underwrite.js";
 import { ChatError, cleanMessages, driveRef, readable, folderGuess, pickPrompt, parsePick, parseSkill, isSkill, withSkill, SKILLS, filesToOpen, clientPack, allClientsPack, chatSystem, type DocFile, type SkillName } from "../../_lib/chat.js";
 import {
@@ -130,7 +134,7 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
       if (method === "POST") return json(201, { deal: await createDeal(db, cleanInput(body, team), me) });
     }
     if (head === "deals" && id && !tail) {
-      if (method === "GET") return json(200, { ...(await getDeal(db, id)), threads: await dealThreads(db, id, me), followups: await listDealFollowups(db, id) });
+      if (method === "GET") return json(200, { ...(await getDeal(db, id)), threads: await dealThreads(db, id, me), followups: await listDealFollowups(db, id), capital: await listDealRequests(db, id).catch(() => []) });
       if (method === "PATCH") {
         const { deal, changed } = await updateDeal(db, id, cleanInput(body, team), me);
         // Into "Documents requested": the founder is emailed their upload link, once. The desk sends it itself when it
@@ -141,6 +145,23 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
       }
     }
     if (head === "deals" && id && tail === "notes" && method === "POST") return json(201, { events: await addNote(db, id, body.text, me) });
+
+    // ---- Capital: every request for money, from the ask to the wire ----
+    if (head === "capital") {
+      // Who may approve, decline and mark money sent. Not set: everyone on the desk. Only people on the desk ever count.
+      const approvers = approverList(env.CAPITAL_APPROVERS).filter((e) => team.includes(e));
+      if (!id && method === "GET") {
+        const [requests, deals] = await Promise.all([listRequests(db), listDeals(db)]);
+        const has = new Set(requests.map((r) => r.deal_id));
+        return json(200, {
+          requests, totals: capitalTotals(requests), can_decide: canDecide(me, approvers), approvers,
+          // Funding deals that are open on the desk and have no request logged yet.
+          unstarted: deals.filter((d) => d.kind === "capital" && !["passed", "rejected", "live"].includes(d.stage) && !has.has(d.id)).map((d) => ({ id: d.id, company: d.company, amount: d.amount, stage: d.stage, ask: d.ask })),
+        });
+      }
+      if (!id && method === "POST") return json(201, { request: await createRequest(db, body as { deal_id: string }, me) });
+      if (id && method === "PATCH") return json(200, { request: await updateRequest(db, id, body, me, approvers) });
+    }
 
     // Fill in the blanks: what this deal is missing, Claude's suggestions, and candidate Drive folders. Saves nothing.
     if (head === "deals" && id && tail === "suggest" && method === "POST") return json(200, await suggestFor(db, id, team));
@@ -262,7 +283,9 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
         // The documents Souq asks this kind of client for, so "what's still missing?" has something to check the folder against.
         const path = deal.kind === "3pl" ? "3pl" : deal.kind === "accelerator" ? "accelerator" : deal.kind === "capital" ? "funding" : null;
         const checklist = path ? docSlotsFor(path).map((d) => `- ${d.label}${d.required ? " (required)" : " (optional)"}`) : [];
+        const money = await listDealRequests(db, deal.id).catch(() => []);
         const asked = [
+          money.length ? `<capital_requests newest_first="true">\n${requestLines(money).join("\n")}\n</capital_requests>` : "",
           checklist.length ? `<documents_souq_asks_for kind="${path}">\n${checklist.join("\n")}\n</documents_souq_asks_for>` : "",
           deal.docs_sent_at ? `<document_request>Their upload link was emailed to them on ${deal.docs_sent_at.slice(0, 10)}. Uploads land in the Documents subfolder of their Drive folder.</document_request>` : checklist.length ? "<document_request>Their upload link has not been emailed to them yet.</document_request>" : "",
         ].filter(Boolean).join("\n\n");
@@ -380,7 +403,7 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
 
     return json(404, { error: "Not found." });
   } catch (e) {
-    if (e instanceof DealError) return json(e.status, { error: e.message, errors: e.fields });
+    if (e instanceof DealError || e instanceof CapitalError) return json(e.status, { error: e.message, errors: e.fields });
     console.error("deal desk error", method, route.join("/"), e);
     return json(500, { error: "Something went wrong on our side. Try again." });
   }

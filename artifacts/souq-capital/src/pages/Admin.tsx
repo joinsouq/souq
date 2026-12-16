@@ -683,6 +683,263 @@ function Inbox({ mail, deals, checking, onCheck, onAdd, onChanged, onFail }: {
   );
 }
 
+// ---- Capital: every request for money, from the ask to the wire ---------------------------
+
+type CapStatus = "requested" | "diligence" | "approved" | "sent" | "declined";
+type CapRequest = {
+  id: string; deal_id: string; company: string; kind: "application" | "draw"; purpose: "inventory" | "services" | "other"; title: string;
+  amount: number | null; status: CapStatus; amount_approved: number | null; decided_at: string | null; decided_by: string | null; decline_reason: string | null;
+  amount_sent: number | null; sent_on: string | null; sent_by: string | null; sheet_url: string | null; notes: string | null; source: string;
+  requested_at: string; created_by: string; updated_at: string;
+};
+type CapData = {
+  requests: CapRequest[]; can_decide: boolean; approvers: string[];
+  totals: Record<"requested" | "diligence" | "approved", { count: number; amount: number }> & { sent: { count: number; amount: number; year: number }; waiting: number };
+  unstarted: { id: string; company: string; amount: number | null; stage: Stage; ask: string | null }[];
+};
+const CAP_STEPS: CapStatus[] = ["requested", "diligence", "approved", "sent"];
+const CAP_LABEL: Record<CapStatus, string> = { requested: "Requested", diligence: "Due diligence", approved: "Approved", sent: "Money sent", declined: "Declined" };
+const CAP_HINT: Record<CapStatus, string> = { requested: "Asked for, not looked at yet", diligence: "Being checked", approved: "Approved, money not sent yet", sent: "The money went out", declined: "" };
+const PURPOSE_LABEL = { inventory: "Inventory", services: "Services or payroll", other: "Other" } as const;
+const capAmount = (r: CapRequest) => (r.status === "sent" ? r.amount_sent : r.status === "approved" ? r.amount_approved : r.amount);
+/** Exact dollars. A wire of $78,371 should never read as $78.4K. */
+const usd = (n: number | null | undefined) => (n == null ? "" : `$${n.toLocaleString("en-US")}`);
+const daysIn = (iso: string) => Math.max(0, Math.floor((Date.now() - Date.parse(iso)) / 86400000));
+
+function Capital({ deals, onOpenDeal, onAsk, onAuth }: { deals: Deal[]; onOpenDeal: (id: string) => void; onAsk: (id: string) => void; onAuth: (clientId?: string) => void }) {
+  const [data, setData] = useState<CapData | null>(null);
+  const [error, setError] = useState("");
+  const [openId, setOpenId] = useState<string | null>(null);
+  const [adding, setAdding] = useState<{ deal_id?: string; title?: string; amount?: number | null } | null>(null);
+  const fail = useCallback((e: unknown) => { const err = e as ApiError; if (err.status === 401) onAuth(err.data?.clientId); else setError(err.data?.error || "That didn't go through. Try again."); }, [onAuth]);
+  const load = useCallback(async () => { try { setData(await api<CapData>("capital")); setError(""); } catch (e) { fail(e); } }, [fail]);
+  useEffect(() => { load(); }, [load]);
+
+  if (!data) return <p className="dd-muted dd-empty">{error || "Loading…"}</p>;
+  const open = data.requests.find((r) => r.id === openId) || null;
+  const t = data.totals;
+  const by = (s: CapStatus) => data.requests.filter((r) => r.status === s).sort((a, b) => a.updated_at.localeCompare(b.updated_at));
+  // Money sent stays on the board for 60 days, then moves to the history list.
+  const recent = (r: CapRequest) => daysIn(r.updated_at) <= 60;
+  const older = by("sent").filter((r) => !recent(r)).reverse();
+  const declined = by("declined").reverse();
+
+  return (
+    <>
+      <section className="dd-hero">
+        <div>
+          <h1>Capital</h1>
+          <p className="dd-muted">Every request for money, from the ask to the wire: first applications and draws from brands we already fund.</p>
+        </div>
+        <button type="button" className="dd-btn dd-btn-primary" onClick={() => setAdding({})}>New request</button>
+      </section>
+      {error && <p className="dd-error" role="alert">{error}</p>}
+
+      <div className="dd-cap-totals">
+        <div><strong>{usd(t.requested.amount) || "$0"}</strong><span>{t.requested.count} requested</span></div>
+        <div><strong>{usd(t.diligence.amount) || "$0"}</strong><span>{t.diligence.count} in due diligence</span></div>
+        <div className={t.approved.count ? "dd-cap-due" : undefined}><strong>{usd(t.approved.amount) || "$0"}</strong><span>{t.approved.count} approved, not sent yet</span></div>
+        <div><strong>{usd(t.sent.amount) || "$0"}</strong><span>{t.sent.count} sent in {t.sent.year}</span></div>
+      </div>
+
+      {data.unstarted.length > 0 && (
+        <details className="dd-ontrack" open={data.requests.length === 0}>
+          <summary>Funding deals with no request logged yet <span className="dd-group-n">{data.unstarted.length}</span></summary>
+          <ul className="dd-cap-unstarted">
+            {data.unstarted.map((d) => (
+              <li key={d.id}>
+                <span><strong>{d.company}</strong> <span className="dd-muted">{STAGE_LABEL[d.stage]}{d.amount != null ? ` · ${usd(d.amount)}` : ""}</span></span>
+                <button type="button" className="dd-btn" onClick={() => setAdding({ deal_id: d.id, title: d.ask || "", amount: d.amount })}>Log their request</button>
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+
+      {data.requests.length === 0 && data.unstarted.length === 0 && (
+        <div className="dd-empty"><p>No capital requests yet.</p><p className="dd-muted">New funding applications from the website land here on their own. Log anything else with "New request".</p></div>
+      )}
+
+      {data.requests.length > 0 && (
+        <div className="dd-cap-board">
+          {CAP_STEPS.map((step) => {
+            const list = step === "sent" ? by("sent").filter(recent).reverse() : by(step);
+            return (
+              <section key={step} className="dd-cap-col" aria-label={CAP_LABEL[step]}>
+                <header><h2>{CAP_LABEL[step]} <span className="dd-group-n">{list.length}</span></h2><p className="dd-small dd-muted">{CAP_HINT[step]}{step === "sent" ? ", last 60 days" : ""}</p></header>
+                {list.map((r) => (
+                  <button key={r.id} type="button" className={`dd-cap-card${step === "approved" ? " dd-cap-card-due" : ""}`} onClick={() => setOpenId(r.id)}>
+                    <strong>{r.company}</strong>
+                    <span className="dd-cap-what">{r.title}</span>
+                    <span className="dd-cap-money">{usd(capAmount(r)) || "No amount"}{r.status !== "requested" && r.status !== "diligence" && r.amount != null && capAmount(r) !== r.amount ? <em className="dd-muted"> of {usd(r.amount)} asked</em> : null}</span>
+                    <span className="dd-small dd-muted">{r.kind === "application" ? "First application" : "Draw"} · {step === "sent" ? `sent ${r.sent_on ? shortDate(r.sent_on) : ""}` : `${daysIn(r.updated_at)}d here`}</span>
+                  </button>
+                ))}
+                {list.length === 0 && <p className="dd-small dd-muted dd-cap-none">Nothing here.</p>}
+              </section>
+            );
+          })}
+        </div>
+      )}
+
+      {(declined.length > 0 || older.length > 0) && (
+        <details className="dd-ontrack">
+          <summary>History <span className="dd-group-n">{declined.length + older.length}</span></summary>
+          <ul className="dd-cap-unstarted">
+            {[...older, ...declined].map((r) => (
+              <li key={r.id}>
+                <span><strong>{r.company}</strong> <span className="dd-muted">{r.title} · {r.status === "sent" ? `${usd(r.amount_sent)} sent ${r.sent_on ? shortDate(r.sent_on) : ""}` : `Declined: ${r.decline_reason || ""}`}</span></span>
+                <button type="button" className="dd-link" onClick={() => setOpenId(r.id)}>Open</button>
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+      {!data.can_decide && <p className="dd-small dd-muted">You can log requests and start due diligence. Approving, declining and marking money sent are for {data.approvers.map(firstName).join(" and ") || "the capital approvers"}.</p>}
+
+      {open && (
+        <CapitalPanel
+          r={open} canDecide={data.can_decide} onClose={() => setOpenId(null)} onChanged={load} onFail={fail}
+          onOpenDeal={() => { setOpenId(null); onOpenDeal(open.deal_id); }} onAsk={() => { setOpenId(null); onAsk(open.deal_id); }}
+        />
+      )}
+      {adding && <CapitalForm deals={deals} seed={adding} onClose={() => setAdding(null)} onAdded={(id) => { setAdding(null); load().then(() => setOpenId(id)); }} onAuth={onAuth} />}
+    </>
+  );
+}
+
+/** One request: what it is, where it stands, and the next move. */
+function CapitalPanel({ r, canDecide, onClose, onChanged, onFail, onOpenDeal, onAsk }: {
+  r: CapRequest; canDecide: boolean; onClose: () => void; onChanged: () => Promise<void> | void; onFail: (e: unknown) => void; onOpenDeal: () => void; onAsk: () => void;
+}) {
+  // Which decision form is open, if any.
+  const [form, setForm] = useState<null | "approve" | "decline" | "sent" | "edit">(null);
+  const [f, setF] = useState({ amount_approved: "", decline_reason: "", amount_sent: "", sent_on: today(), title: r.title, amount: r.amount == null ? "" : String(r.amount), purpose: r.purpose, sheet_url: r.sheet_url || "", notes: r.notes || "" });
+  const [errors, setErrors] = useState<FieldErrors>({});
+  const [busy, setBusy] = useState(false);
+  const set = (k: keyof typeof f) => (e: { target: { value: string } }) => setF({ ...f, [k]: e.target.value });
+
+  async function send(patch: Record<string, unknown>) {
+    setBusy(true); setErrors({});
+    try { await api(`capital/${r.id}`, "PATCH", patch); setForm(null); await onChanged(); }
+    catch (e) { const err = e as ApiError; if (err.status === 400 && err.data?.errors) setErrors(err.data.errors); else onFail(e); }
+    setBusy(false);
+  }
+  const open = (which: typeof form) => {
+    setErrors({});
+    setF({ ...f, amount_approved: String(r.amount_approved ?? r.amount ?? ""), amount_sent: String(r.amount_sent ?? r.amount_approved ?? ""), sent_on: r.sent_on || today(), decline_reason: r.decline_reason || "" });
+    setForm(which);
+  };
+  const locked = !canDecide;
+
+  return (
+    <Panel title={r.company} tools={<button type="button" className="dd-link" onClick={onOpenDeal}>Open the deal</button>} onClose={onClose}>
+      <div className="dd-cap-panel">
+        <p className="dd-cap-lede">{r.title}</p>
+        <ol className="dd-cap-steps" aria-label="Where this request stands">
+          {CAP_STEPS.map((s) => <li key={s} className={r.status === s ? "dd-cap-step-now" : CAP_STEPS.indexOf(s) < CAP_STEPS.indexOf(r.status) ? "dd-cap-step-done" : undefined}>{CAP_LABEL[s]}</li>)}
+          {r.status === "declined" && <li className="dd-cap-step-now">Declined</li>}
+        </ol>
+
+        <dl className="dd-cap-facts">
+          <div><dt>Asked for</dt><dd>{usd(r.amount) || "No amount given"}</dd></div>
+          {r.amount_approved != null && <div><dt>Approved</dt><dd>{usd(r.amount_approved)}{r.decided_by ? ` by ${firstName(r.decided_by)}` : ""}</dd></div>}
+          {r.status === "sent" && <div><dt>Sent</dt><dd>{usd(r.amount_sent)} on {r.sent_on ? shortDate(r.sent_on) : ""}{r.sent_by ? `, recorded by ${firstName(r.sent_by)}` : ""}</dd></div>}
+          {r.status === "declined" && <div><dt>Declined</dt><dd>{r.decline_reason}{r.decided_by ? ` (${firstName(r.decided_by)})` : ""}</dd></div>}
+          <div><dt>Type</dt><dd>{r.kind === "application" ? "First application" : "Draw"} · {PURPOSE_LABEL[r.purpose]}</dd></div>
+          <div><dt>Logged</dt><dd>{ago(r.requested_at)}{r.source === "website" ? ", from the website form" : ` by ${firstName(r.created_by)}`}</dd></div>
+          {r.sheet_url && <div><dt>Workbook</dt><dd><a className="dd-link" href={r.sheet_url} target="_blank" rel="noreferrer">Open the request sheet</a></dd></div>}
+          {r.notes && <div><dt>Notes</dt><dd className="dd-cap-notes">{r.notes}</dd></div>}
+        </dl>
+
+        {form === null && (
+          <div className="dd-actions">
+            {r.status === "requested" && <button type="button" className="dd-btn dd-btn-primary" onClick={() => send({ status: "diligence" })} disabled={busy}>Start due diligence</button>}
+            {r.status === "diligence" && <button type="button" className="dd-btn" onClick={onAsk}>Run due diligence in Ask</button>}
+            {(r.status === "requested" || r.status === "diligence") && <button type="button" className={`dd-btn${r.status === "diligence" ? " dd-btn-primary" : ""}`} onClick={() => open("approve")} disabled={locked}>Approve</button>}
+            {(r.status === "requested" || r.status === "diligence") && <button type="button" className="dd-btn" onClick={() => open("decline")} disabled={locked}>Decline</button>}
+            {r.status === "approved" && <button type="button" className="dd-btn dd-btn-primary" onClick={() => open("sent")} disabled={locked}>Mark money sent</button>}
+            {r.status === "diligence" && <button type="button" className="dd-link" onClick={() => send({ status: "requested" })} disabled={busy}>Back to Requested</button>}
+            {r.status === "approved" && <button type="button" className="dd-link" onClick={() => send({ status: "diligence" })} disabled={busy || locked}>Take back the approval</button>}
+            {r.status === "sent" && <button type="button" className="dd-link" onClick={() => send({ status: "approved" })} disabled={busy || locked}>Not sent after all</button>}
+            {r.status === "declined" && <button type="button" className="dd-link" onClick={() => send({ status: "diligence" })} disabled={busy || locked}>Reopen</button>}
+            <button type="button" className="dd-link" onClick={() => open("edit")}>Edit details</button>
+          </div>
+        )}
+        {locked && form === null && (r.status !== "sent" && r.status !== "declined") && <p className="dd-small dd-muted">Approving, declining and marking money sent are for the capital approvers.</p>}
+
+        {form === "approve" && (
+          <form className="dd-form" onSubmit={(e) => { e.preventDefault(); send({ status: "approved", amount_approved: f.amount_approved }); }}>
+            <Field label="Amount approved" error={errors.amount_approved}><input className="dd-input" autoFocus inputMode="decimal" value={f.amount_approved} onChange={set("amount_approved")} placeholder="75,000 or 75k" /></Field>
+            <div className="dd-actions dd-wide"><button type="submit" className="dd-btn dd-btn-primary" disabled={busy}>Approve</button><button type="button" className="dd-link" onClick={() => setForm(null)}>Cancel</button></div>
+          </form>
+        )}
+        {form === "decline" && (
+          <form className="dd-form" onSubmit={(e) => { e.preventDefault(); send({ status: "declined", decline_reason: f.decline_reason }); }}>
+            <Field label="Why it's declined" error={errors.decline_reason} wide><textarea className="dd-input" autoFocus rows={2} value={f.decline_reason} onChange={set("decline_reason")} placeholder="One line the team will see" /></Field>
+            <div className="dd-actions dd-wide"><button type="submit" className="dd-btn dd-btn-primary" disabled={busy}>Decline</button><button type="button" className="dd-link" onClick={() => setForm(null)}>Cancel</button></div>
+          </form>
+        )}
+        {form === "sent" && (
+          <form className="dd-form" onSubmit={(e) => { e.preventDefault(); send({ status: "sent", amount_sent: f.amount_sent, sent_on: f.sent_on }); }}>
+            <p className="dd-small dd-muted dd-wide">This records that the money went out. The desk doesn't send any money itself.</p>
+            <Field label="Amount sent" error={errors.amount_sent}><input className="dd-input" autoFocus inputMode="decimal" value={f.amount_sent} onChange={set("amount_sent")} /></Field>
+            <Field label="Date it went out" error={errors.sent_on}><input className="dd-input" type="date" max={today()} value={f.sent_on} onChange={set("sent_on")} /></Field>
+            <div className="dd-actions dd-wide"><button type="submit" className="dd-btn dd-btn-primary" disabled={busy}>Mark money sent</button><button type="button" className="dd-link" onClick={() => setForm(null)}>Cancel</button></div>
+          </form>
+        )}
+        {form === "edit" && (
+          <form className="dd-form" onSubmit={(e) => { e.preventDefault(); send({ title: f.title, amount: f.amount, purpose: f.purpose, sheet_url: f.sheet_url, notes: f.notes }); }}>
+            <Field label="What it's for" error={errors.title} wide><input className="dd-input" autoFocus value={f.title} onChange={set("title")} /></Field>
+            <Field label="Amount asked for" error={errors.amount}><input className="dd-input" inputMode="decimal" value={f.amount} onChange={set("amount")} placeholder="75,000 or 75k" /></Field>
+            <Field label="Funding for"><select className="dd-input" value={f.purpose} onChange={set("purpose")}>{(Object.keys(PURPOSE_LABEL) as (keyof typeof PURPOSE_LABEL)[]).map((p) => <option key={p} value={p}>{PURPOSE_LABEL[p]}</option>)}</select></Field>
+            <Field label="Link to their request sheet" error={errors.sheet_url} wide><input className="dd-input" type="url" value={f.sheet_url} onChange={set("sheet_url")} placeholder="https://docs.google.com/spreadsheets/…" /></Field>
+            <Field label="Notes" wide><textarea className="dd-input" rows={3} value={f.notes} onChange={set("notes")} /></Field>
+            <div className="dd-actions dd-wide"><button type="submit" className="dd-btn dd-btn-primary" disabled={busy}>Save</button><button type="button" className="dd-link" onClick={() => setForm(null)}>Cancel</button></div>
+          </form>
+        )}
+      </div>
+    </Panel>
+  );
+}
+
+function CapitalForm({ deals, seed, onClose, onAdded, onAuth }: {
+  deals: Deal[]; seed: { deal_id?: string; title?: string; amount?: number | null }; onClose: () => void; onAdded: (id: string) => void; onAuth: (clientId?: string) => void;
+}) {
+  const [f, setF] = useState({ deal_id: seed.deal_id || "", title: seed.title || "", amount: seed.amount == null ? "" : String(seed.amount), purpose: "inventory", sheet_url: "", notes: "" });
+  const [errors, setErrors] = useState<FieldErrors>({});
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const set = (k: keyof typeof f) => (e: { target: { value: string } }) => setF({ ...f, [k]: e.target.value });
+  const clients = deals.filter((d) => !isClosedStage(d.stage)).sort((a, b) => a.company.localeCompare(b.company));
+  async function submit(e: FormEvent) {
+    e.preventDefault();
+    setBusy(true); setErrors({}); setError("");
+    try { onAdded((await api<{ request: CapRequest }>("capital", "POST", f)).request.id); }
+    catch (x) { const err = x as ApiError; if (err.status === 401) onAuth(err.data?.clientId); else if (err.data?.errors) setErrors(err.data.errors); else setError(err.data?.error || "That didn't save. Try again."); }
+    setBusy(false);
+  }
+  return (
+    <Panel title="New capital request" onClose={onClose}>
+      <form className="dd-form" onSubmit={submit}>
+        <Field label="Client" error={errors.deal_id} wide hint={<small className="dd-muted">Not listed? Add them as a deal first, then log the request.</small>}>
+          <select className="dd-input" value={f.deal_id} onChange={set("deal_id")} autoFocus={!seed.deal_id}>
+            <option value="">Choose the client…</option>
+            {clients.map((d) => <option key={d.id} value={d.id}>{d.company}{d.stage === "live" ? " (live)" : ""}</option>)}
+          </select>
+        </Field>
+        <Field label="What it's for" error={errors.title} wide><input className="dd-input" value={f.title} onChange={set("title")} placeholder="Spring production run, or Nov to Dec payroll" autoFocus={Boolean(seed.deal_id)} /></Field>
+        <Field label="Amount asked for" error={errors.amount}><input className="dd-input" inputMode="decimal" value={f.amount} onChange={set("amount")} placeholder="75,000 or 75k" /></Field>
+        <Field label="Funding for"><select className="dd-input" value={f.purpose} onChange={set("purpose")}>{(Object.keys(PURPOSE_LABEL) as (keyof typeof PURPOSE_LABEL)[]).map((p) => <option key={p} value={p}>{PURPOSE_LABEL[p]}</option>)}</select></Field>
+        <Field label="Link to their request sheet" error={errors.sheet_url} wide><input className="dd-input" type="url" value={f.sheet_url} onChange={set("sheet_url")} placeholder="https://docs.google.com/spreadsheets/… (optional)" /></Field>
+        <Field label="Notes" wide><textarea className="dd-input" rows={3} value={f.notes} onChange={set("notes")} placeholder="Optional" /></Field>
+        {error && <p className="dd-error dd-wide" role="alert">{error}</p>}
+        <div className="dd-actions dd-wide"><button type="submit" className="dd-btn dd-btn-primary" disabled={busy}>{busy ? "Saving…" : "Log request"}</button><button type="button" className="dd-link" onClick={onClose}>Cancel</button></div>
+      </form>
+    </Panel>
+  );
+}
+
 // ---- Fill in the blanks: Claude suggests what each deal is missing ------------------------
 
 type TidyField = "owner" | "contact_name" | "contact_email" | "legal_name" | "ask" | "amount" | "next_step" | "due";
@@ -1095,7 +1352,7 @@ function Board({ deals, onOpen, onMove, onFlip }: { deals: Deal[]; onOpen: (id: 
 
 // ---- The desk --------------------------------------------------------------------
 
-type View = "board" | "today" | "all" | "inbox" | "ask";
+type View = "board" | "today" | "all" | "inbox" | "ask" | "capital";
 type Undo = { id: string; patch: Patch };
 
 function Desk({ me, onSignedOut, theme, onTheme }: { me: Me; onSignedOut: () => void; theme: Theme; onTheme: () => void }) {
@@ -1325,6 +1582,7 @@ function Desk({ me, onSignedOut, theme, onTheme }: { me: Me; onSignedOut: () => 
             <button type="button" aria-pressed={view === "today"} onClick={() => setView("today")}>Today</button>
             <button type="button" aria-pressed={view === "all"} onClick={() => setView("all")}>List</button>
             <button type="button" aria-pressed={view === "inbox"} onClick={() => setView("inbox")}>Inbox{mail.connected && mail.inbox > 0 && <span className="dd-badge">{mail.inbox}</span>}</button>
+            <button type="button" aria-pressed={view === "capital"} onClick={() => setView("capital")}>Capital</button>
             <button type="button" aria-pressed={view === "ask"} onClick={() => setView("ask")}>Ask</button>
           </nav>
         </div>
@@ -1384,6 +1642,10 @@ function Desk({ me, onSignedOut, theme, onTheme }: { me: Me; onSignedOut: () => 
             <Board deals={boardDeals} onOpen={(id) => openDeal(id)} onMove={move} onFlip={flip} />
             <p className="dd-hint dd-muted">Drag a card to another column to move it. The coral edge means we owe a reply. Click a card for everything about the deal.</p>
           </>
+        )}
+
+        {deals && view === "capital" && (
+          <Capital deals={deals} onOpenDeal={(id) => openDeal(id)} onAsk={(id) => { setAskAbout(id); setView("ask"); }} onAuth={onSignedOut} />
         )}
 
         {deals && view === "ask" && (
@@ -1597,6 +1859,7 @@ function DealPanel({ id, me, ids, autoDraft, mailOn, onGo, onClose, onSaved, onA
   const [copied, setCopied] = useState("");
   const [threads, setThreads] = useState<MailThread[]>([]);
   const [followups, setFollowups] = useState<Followup[]>([]);
+  const [capital, setCapital] = useState<CapRequest[]>([]);
   const [callText, setCallText] = useState("");
   const [callBusy, setCallBusy] = useState(false);
   const [callSaid, setCallSaid] = useState("");
@@ -1614,8 +1877,8 @@ function DealPanel({ id, me, ids, autoDraft, mailOn, onGo, onClose, onSaved, onA
 
   useEffect(() => {
     let live = true;
-    api<{ deal: Deal; events: DealEvent[]; threads?: MailThread[]; followups?: Followup[] }>(`deals/${id}`)
-      .then((r) => { if (live) { setDeal(r.deal); setEvents(r.events); setThreads(r.threads || []); setFollowups(r.followups || []); } })
+    api<{ deal: Deal; events: DealEvent[]; threads?: MailThread[]; followups?: Followup[]; capital?: CapRequest[] }>(`deals/${id}`)
+      .then((r) => { if (live) { setDeal(r.deal); setEvents(r.events); setThreads(r.threads || []); setFollowups(r.followups || []); setCapital(r.capital || []); } })
       .catch((e) => live && fail(e));
     return () => { live = false; };
   }, [id, fail]);
@@ -1863,6 +2126,20 @@ function DealPanel({ id, me, ids, autoDraft, mailOn, onGo, onClose, onSaved, onA
                   </li>
                 ))}
               </ul>
+            </section>
+          )}
+
+          {capital.length > 0 && (
+            <section className="dd-history">
+              <h3>Capital requests</h3>
+              <ul className="dd-cap-unstarted">
+                {capital.map((c) => (
+                  <li key={c.id}>
+                    <span><strong>{c.title}</strong> <span className="dd-muted">{usd(capAmount(c)) || "No amount"} · {CAP_LABEL[c.status]}{c.status === "sent" && c.sent_on ? ` ${shortDate(c.sent_on)}` : ""}</span></span>
+                  </li>
+                ))}
+              </ul>
+              <p className="dd-small dd-muted">Managed on the Capital tab.</p>
             </section>
           )}
 

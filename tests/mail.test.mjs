@@ -24,7 +24,7 @@ const TEAM_DOMAINS = ["joinsouq.com", "souq.capital"];
 function testDb() {
   const sqlite = new DatabaseSync(":memory:");
   sqlite.exec("PRAGMA foreign_keys = ON");
-  for (const f of ["0001_deal_desk.sql", "0002_mail.sql", "0003_mail_relevance.sql", "0004_mail_reading.sql", "0005_followups.sql"]) sqlite.exec(readFileSync(new URL(`../migrations/${f}`, import.meta.url), "utf8"));
+  for (const f of ["0001_deal_desk.sql", "0002_mail.sql", "0003_mail_relevance.sql", "0004_mail_reading.sql", "0005_followups.sql", "0006_capital.sql"]) sqlite.exec(readFileSync(new URL(`../migrations/${f}`, import.meta.url), "utf8"));
   const stmt = (sql, values = []) => ({
     bind: (...v) => stmt(sql, v),
     first: async () => sqlite.prepare(sql).get(...values) ?? null,

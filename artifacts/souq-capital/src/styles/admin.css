@@ -63,9 +63,10 @@
   padding: .8rem clamp(1rem, 3vw, 2rem); background: color-mix(in oklab, var(--dd-bg) 92%, transparent);
   backdrop-filter: blur(8px); border-bottom: 1px solid var(--dd-line);
 }
-.dd-brand { display: flex; align-items: center; gap: .75rem; font-weight: 500; }
+.dd-brand { display: flex; align-items: center; gap: .75rem; font-weight: 500; min-width: 0; max-width: 100%; }
+.dd-brand .dd-logo { flex: none; }
 .dd-brand > span { padding-left: .75rem; border-left: 1px solid var(--dd-line); white-space: nowrap; }
-.dd-tabs { display: flex; gap: .2rem; margin-left: .75rem; padding: .2rem; background: var(--dd-raise); border-radius: 999px; max-width: 100%; overflow-x: auto; scrollbar-width: none; }
+.dd-tabs { display: flex; gap: .2rem; margin-left: .75rem; padding: .2rem; background: var(--dd-raise); border-radius: 999px; max-width: 100%; min-width: 0; flex: 0 1 auto; overflow-x: auto; scrollbar-width: none; }
 .dd-tabs button { min-height: 32px; padding: 0 .9rem; border: 0; border-radius: 999px; background: none; color: var(--dd-muted); font: inherit; font-weight: 500; cursor: pointer; white-space: nowrap; }
 .dd-tabs button:hover { color: var(--dd-text); }
 .dd-tabs button[aria-pressed="true"] { background: var(--dd-panel); color: var(--dd-text); box-shadow: 0 1px 2px rgb(0 0 0 / .18); }
@@ -386,6 +387,44 @@ button.dd-ball:hover { border-color: var(--dd-line); background: var(--dd-raise)
   .dd-brief-item { grid-template-columns: minmax(0, 1fr); }
   .dd-brief-actions { justify-content: flex-start; }
 }
+/* Capital: requests for money, from the ask to the wire */
+.dd-cap-totals { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .7rem; margin-bottom: 1.4rem; }
+.dd-cap-totals div { display: grid; gap: .15rem; padding: .9rem 1rem; border: 1px solid var(--dd-line); border-radius: 14px; background: var(--dd-panel); }
+.dd-cap-totals strong { font-size: 1.45rem; font-weight: 550; line-height: 1.1; font-variant-numeric: tabular-nums; }
+.dd-cap-totals span { font-size: 12.5px; color: var(--dd-muted); }
+.dd-cap-totals .dd-cap-due { border-color: var(--souq-coral); }
+.dd-cap-board { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .9rem; align-items: start; margin: 1.2rem 0 1.6rem; }
+.dd-cap-col { display: grid; gap: .55rem; min-width: 0; padding: .8rem; border-radius: 16px; background: var(--dd-raise); }
+.dd-cap-col header h2 { display: flex; align-items: center; gap: .45rem; font-size: 1rem; font-weight: 600; }
+.dd-cap-card { display: grid; gap: .2rem; width: 100%; padding: .75rem .85rem; border: 1px solid var(--dd-line); border-radius: 12px; background: var(--dd-panel); color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.dd-cap-card:hover { border-color: var(--dd-muted); }
+.dd-cap-card-due { border-left: 3px solid var(--souq-coral); }
+.dd-cap-card strong { font-weight: 600; overflow-wrap: anywhere; }
+.dd-cap-what { font-size: 13.5px; overflow-wrap: anywhere; }
+.dd-cap-money { font-size: 1.05rem; font-weight: 550; font-variant-numeric: tabular-nums; }
+.dd-cap-money em { font-style: normal; font-size: 12.5px; font-weight: 400; }
+.dd-cap-none { padding: .4rem .2rem; }
+.dd-cap-unstarted { display: grid; margin-top: .5rem; }
+.dd-cap-unstarted li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .4rem 1rem; padding: .55rem 0; border-top: 1px solid var(--dd-line); }
+.dd-ontrack .dd-cap-unstarted li strong { min-width: 0; }
+.dd-ontrack .dd-cap-unstarted li button { width: auto; }
+.dd-cap-unstarted .dd-btn { padding: .3rem .75rem; font-size: 13px; }
+.dd-cap-panel { display: grid; gap: 1.1rem; }
+.dd-cap-lede { font-size: 1.15rem; }
+.dd-cap-steps { display: flex; flex-wrap: wrap; gap: .35rem; }
+.dd-cap-steps li { padding: .2rem .7rem; border: 1px solid var(--dd-line); border-radius: 999px; font-size: 12.5px; color: var(--dd-muted); }
+.dd-cap-steps .dd-cap-step-done { color: inherit; }
+.dd-cap-steps .dd-cap-step-now { border-color: transparent; background: var(--souq-coral); color: #17110e; font-weight: 600; }
+.dd-cap-facts { display: grid; gap: .5rem; }
+.dd-cap-facts div { display: grid; grid-template-columns: 7rem minmax(0, 1fr); gap: .8rem; }
+.dd-cap-facts dt { font-size: 12.5px; font-weight: 600; color: var(--dd-muted); padding-top: .1rem; }
+.dd-cap-facts dd { margin: 0; overflow-wrap: anywhere; }
+.dd-cap-notes { white-space: pre-wrap; }
+@media (max-width: 900px) {
+  .dd-cap-totals { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .dd-cap-board { grid-template-columns: minmax(0, 1fr); }
+}
+
 /* Follow-ups from calls, on a deal */
 .dd-followups { display: grid; gap: .45rem; margin-bottom: .6rem; }
 .dd-followups li { display: grid; gap: .1rem; }

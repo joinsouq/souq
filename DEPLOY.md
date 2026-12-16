@@ -254,6 +254,18 @@ Everything else on a deal (ask, deadline, owner, next step, notes) lives only on
 
 Add a new file to `migrations/` (`0002_...sql`), then `pnpm deals:migrate`. To try it locally first: `npx wrangler d1 migrations apply souq-deals --local`, then `pnpm pages:dev` and open `http://localhost:8788/admin` (put `GOOGLE_CLIENT_ID` and `ADMIN_EMAILS` in `.dev.vars`).
 
+### Capital (requests for money)
+
+The Capital tab tracks every request for money from the ask to the wire: a brand's first funding application and each later draw from a brand Souq already funds. A request moves through Requested, Due diligence, Approved, Money sent, or it is Declined. Every move is written to the client's history with who made it.
+
+- **New funding applications** from the website land in Requested on their own. Anything else is logged with "New request".
+- **The desk only keeps the record.** It never moves money. "Money sent" means someone recorded that the wire went out, with the amount and the day.
+- **Who can decide.** Anyone on the desk can log a request and start due diligence. To limit approving, declining and marking money sent to named people, set `CAPITAL_APPROVERS` to their sign-in emails, comma separated: `npx wrangler pages secret put CAPITAL_APPROVERS --project-name souqweb`. Leave it unset and everyone on the desk can decide. Only emails that are also in `ADMIN_EMAILS` count.
+- **Their own workbook.** Each request can carry a link to the client's request sheet (the model with costs, revenue and profit share). The numbers stay in that sheet; the desk holds the status, the amounts asked, approved and sent, and the dates.
+- **Ask** knows a client's requests and where each one stands, so due diligence on a draw can run there with the underwriting skill.
+
+Table: `capital_requests` (migration `0006_capital.sql`).
+
 ## Viktor in Slack
 
 Each underwriting draft is posted to #souq-pipeline with its verdict, the Doc link and the Asana card. Reply in that message's thread and tag @Viktor to talk through or edit the draft.

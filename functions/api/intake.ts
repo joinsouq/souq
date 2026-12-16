@@ -15,6 +15,7 @@ import { confirmationFor, sendEmail } from "../_lib/email.js";
 import { bindEnv } from "../_lib/env.js";
 import { enqueue, updateNotes } from "../_lib/jobs.js";
 import { syncCard, parseAmount, type Db } from "../_lib/deals.js";
+import { createRequest } from "../_lib/capital.js";
 import { checkOfficeHours, BOOKING_URL } from "../_lib/officeHours.js";
 
 const BREAK = "\u0000break";
@@ -158,6 +159,19 @@ export const onRequest: PagesFunction<Record<string, string>> = async ({ request
         drive_url: folderId ? folderUrl(folderId) : null,
       },
     }).catch((e) => console.error("deal desk add failed", e));
+    // A funding application is a capital request: it goes into the Capital stream as "Requested".
+    if (form.id === "funding") {
+      try {
+        const deal = await deskDb.prepare("SELECT id FROM deals WHERE asana_gid = ?").bind(task.gid).first<{ id: string }>();
+        if (deal) {
+          await createRequest(deskDb, {
+            deal_id: deal.id, kind: "application", amount: parseAmount(answers.amount) ?? null,
+            purpose: /services|payroll/i.test(pick("model")) ? "services" : "inventory",
+            title: String(answers.useOfFunds || "").replace(/\s+/g, " ").trim().slice(0, 160) || `Funding application: ${pick("model") || "working capital"}`,
+          }, "Website", "website");
+        }
+      } catch (e) { console.error("capital request add failed", e); }
+    }
   }
 
   // 3PL: the 3PL lead gets the brand's Drive folder (intake, cover sheet, and their uploads).

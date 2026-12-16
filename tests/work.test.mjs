@@ -10,6 +10,7 @@ import { createDeal, getDeal, listDeals, syncCard, cleanInput, docsRequest, uplo
 import { noteText, callPrompt, parseCall, saveCallRead, listOpenFollowups, listDealFollowups, doneFollowup, syncCalls, CallsError } from "../functions/_lib/calls.ts";
 import { gaps, tidyPrompt, parseSuggestions } from "../functions/_lib/tidy.ts";
 import { buildBrief } from "../functions/_lib/mail.ts";
+import { createRequest, updateRequest, listRequests, listDealRequests, capitalTotals, requestLines, approverList, canDecide, CapitalError } from "../functions/_lib/capital.ts";
 
 const ME = "amna@joinsouq.com";
 const AHMAD = "ahmad@souq.capital";
@@ -18,7 +19,7 @@ const TEAM = [ME, AHMAD];
 function testDb() {
   const sqlite = new DatabaseSync(":memory:");
   sqlite.exec("PRAGMA foreign_keys = ON");
-  for (const f of ["0001_deal_desk.sql", "0002_mail.sql", "0003_mail_relevance.sql", "0004_mail_reading.sql", "0005_followups.sql"]) sqlite.exec(readFileSync(new URL(`../migrations/${f}`, import.meta.url), "utf8"));
+  for (const f of ["0001_deal_desk.sql", "0002_mail.sql", "0003_mail_relevance.sql", "0004_mail_reading.sql", "0005_followups.sql", "0006_capital.sql"]) sqlite.exec(readFileSync(new URL(`../migrations/${f}`, import.meta.url), "utf8"));
   const stmt = (sql, values = []) => ({
     bind: (...v) => stmt(sql, v),
     first: async () => sqlite.prepare(sql).get(...values) ?? null,
@@ -268,4 +269,110 @@ test("the brief: a company already on the desk is never called new, even a live 
   ], ME);
   assert.deepEqual(brief.map((i) => [i.kind, i.company, i.deal_id === null]), [["new", "Brand New Co", true], ["about", "Noun", false], ["about", "Noun", false], ["about", "ELAA the Label", false]]);
   assert.ok(brief.filter((i) => i.kind === "about").every((i) => i.text.includes("isn't on the deal yet")));
+});
+
+// ---- the Capital stream ---------------------------------------------------------------------
+
+const SAFEER = "safeer@souq.capital";
+
+test("capital: a request is logged against a client, first one is the application, later ones are draws", async () => {
+  const db = testDb();
+  const deal = await createDeal(db, { company: "Dinar Standard", kind: "capital" }, ME);
+  const first = await createRequest(db, { deal_id: deal.id, title: " HPDC Nov to Dec payroll ", amount: "78,371", purpose: "services", sheet_url: "https://docs.google.com/spreadsheets/d/abc" }, ME);
+  assert.deepEqual([first.kind, first.purpose, first.title, first.amount, first.status, first.source, first.created_by], ["application", "services", "HPDC Nov to Dec payroll", 78371, "requested", "desk", ME]);
+  const second = await createRequest(db, { deal_id: deal.id, title: "2026 H2 retainer", amount: "54k" }, ME);
+  assert.deepEqual([second.kind, second.purpose, second.amount], ["draw", "inventory", 54000]);
+  const live = await createDeal(db, { company: "Veiled", stage: "live" }, ME);
+  assert.equal((await createRequest(db, { deal_id: live.id, title: "Spring PO" }, ME)).kind, "draw", "a brand that's already live is drawing, not applying");
+  assert.ok((await getDeal(db, deal.id)).events.some((e) => e.text === "Capital request logged: HPDC Nov to Dec payroll ($78,371)"), "it's on the client's history");
+  assert.deepEqual((await listDealRequests(db, deal.id)).map((r) => r.title).sort(), ["2026 H2 retainer", "HPDC Nov to Dec payroll"]);
+  assert.equal((await listRequests(db))[0].company !== undefined, true);
+
+  await assert.rejects(createRequest(db, { deal_id: "nope", title: "x" }, ME), (e) => e instanceof CapitalError && e.fields.deal_id !== undefined);
+  await assert.rejects(createRequest(db, { deal_id: deal.id, title: " ", amount: "lots", sheet_url: "docs.google.com/x" }, ME), (e) => Boolean(e.fields.title && e.fields.amount && e.fields.sheet_url));
+});
+
+test("capital: requested > due diligence > approved > money sent, each move on the record", async () => {
+  const db = testDb();
+  const deal = await createDeal(db, { company: "Dinar Standard", kind: "capital" }, ME);
+  let r = await createRequest(db, { deal_id: deal.id, title: "HPDC payroll", amount: 100000 }, ME);
+  r = await updateRequest(db, r.id, { status: "diligence" }, ME, []);
+  assert.equal(r.status, "diligence");
+
+  await assert.rejects(updateRequest(db, r.id, { status: "sent" }, ME, []), /Approve the request first/);
+  await assert.rejects(updateRequest(db, r.id, { status: "approved", amount_approved: "0" }, ME, []), (e) => e.fields.amount_approved !== undefined);
+  r = await updateRequest(db, r.id, { status: "approved", amount_approved: "75k" }, ME, []);
+  assert.deepEqual([r.status, r.amount_approved, r.decided_by, Boolean(r.decided_at)], ["approved", 75000, ME, true]);
+
+  await assert.rejects(updateRequest(db, r.id, { status: "sent", sent_on: "2099-01-01" }, ME, [], "2026-12-16"), (e) => e.fields.sent_on === "That date hasn't happened yet.");
+  await assert.rejects(updateRequest(db, r.id, { status: "sent", sent_on: "next week" }, ME, [], "2026-12-16"), (e) => e.fields.sent_on !== undefined);
+  r = await updateRequest(db, r.id, { status: "sent", sent_on: "2026-12-15" }, ME, [], "2026-12-16");
+  assert.deepEqual([r.status, r.amount_sent, r.sent_on, r.sent_by], ["sent", 75000, "2026-12-15", ME], "the amount sent defaults to what was approved");
+
+  const history = (await getDeal(db, deal.id)).events.map((e) => e.text);
+  assert.ok(history.includes("Capital request moved to Due diligence: HPDC payroll"));
+  assert.ok(history.includes("Capital request approved: HPDC payroll ($75,000)"));
+  assert.ok(history.includes("Capital request marked as money sent: HPDC payroll ($75,000 on 2026-12-15)"));
+
+  // A slip is undone by moving it back: the wire record comes off, the approval stays.
+  r = await updateRequest(db, r.id, { status: "approved" }, ME, []);
+  assert.deepEqual([r.status, r.amount_approved, r.amount_sent, r.sent_on], ["approved", 75000, null, null]);
+  r = await updateRequest(db, r.id, { status: "diligence" }, ME, []);
+  assert.deepEqual([r.amount_approved, r.decided_by], [null, null]);
+});
+
+test("capital: declining needs a reason, and details can be edited without touching the decision", async () => {
+  const db = testDb();
+  const deal = await createDeal(db, { company: "Hearthy", kind: "capital" }, ME);
+  let r = await createRequest(db, { deal_id: deal.id, title: "Q1 inventory", amount: 40000 }, ME);
+  await assert.rejects(updateRequest(db, r.id, { status: "declined" }, ME, []), (e) => e.fields.decline_reason !== undefined);
+  r = await updateRequest(db, r.id, { status: "declined", decline_reason: "Revenue under the minimum" }, ME, []);
+  assert.deepEqual([r.status, r.decline_reason, r.amount_approved], ["declined", "Revenue under the minimum", null]);
+  r = await updateRequest(db, r.id, { title: "Q1 inventory buy", notes: "Revisit in spring", amount: "45k" }, ME, []);
+  assert.deepEqual([r.title, r.notes, r.amount, r.status, r.decline_reason], ["Q1 inventory buy", "Revisit in spring", 45000, "declined", "Revenue under the minimum"]);
+  await assert.rejects(updateRequest(db, r.id, { status: "wired" }, ME, []), /isn't a step/);
+  await assert.rejects(updateRequest(db, "nope", { title: "x" }, ME, []), (e) => e.status === 404);
+});
+
+test("capital: with approvers named, only they can approve, decline or mark money sent", async () => {
+  assert.deepEqual(approverList(" Safeer@Souq.Capital , "), [SAFEER]);
+  assert.deepEqual([canDecide(ME, []), canDecide(ME, [SAFEER]), canDecide("SAFEER@souq.capital", [SAFEER])], [true, false, true]);
+
+  const db = testDb();
+  const deal = await createDeal(db, { company: "Dinar Standard", kind: "capital" }, ME);
+  let r = await createRequest(db, { deal_id: deal.id, title: "HPDC payroll", amount: 100000 }, ME);
+  // Anyone on the desk can log it, edit it and start due diligence.
+  r = await updateRequest(db, r.id, { status: "diligence", notes: "Docs in" }, ME, [SAFEER]);
+  assert.equal(r.status, "diligence");
+  for (const move of [{ status: "approved", amount_approved: 100000 }, { status: "declined", decline_reason: "no" }, { amount_approved: 1 }]) {
+    await assert.rejects(updateRequest(db, r.id, move, ME, [SAFEER]), (e) => e.status === 403);
+  }
+  r = await updateRequest(db, r.id, { status: "approved", amount_approved: 90000 }, SAFEER, [SAFEER]);
+  await assert.rejects(updateRequest(db, r.id, { status: "sent" }, ME, [SAFEER]), (e) => e.status === 403);
+  await assert.rejects(updateRequest(db, r.id, { status: "diligence" }, ME, [SAFEER]), (e) => e.status === 403, "nor can anyone else pull an approval back");
+  r = await updateRequest(db, r.id, { status: "sent", amount_sent: 90000 }, SAFEER, [SAFEER]);
+  assert.deepEqual([r.status, r.sent_by], ["sent", SAFEER]);
+  assert.equal((await updateRequest(db, r.id, { notes: "Wire confirmed by bank" }, ME, [SAFEER])).notes, "Wire confirmed by bank", "a note is still fine");
+});
+
+test("capital: the totals, and what Claude is told about a client's requests", async () => {
+  const rows = [
+    { status: "requested", amount: 10000, amount_approved: null, amount_sent: null, sent_on: null },
+    { status: "requested", amount: null, amount_approved: null, amount_sent: null, sent_on: null },
+    { status: "diligence", amount: 20000, amount_approved: null, amount_sent: null, sent_on: null },
+    { status: "approved", amount: 50000, amount_approved: 40000, amount_sent: null, sent_on: null },
+    { status: "sent", amount: 80000, amount_approved: 75000, amount_sent: 75000, sent_on: "2026-03-02" },
+    { status: "sent", amount: 5000, amount_approved: 5000, amount_sent: 5000, sent_on: "2025-11-20" },
+    { status: "declined", amount: 999999, amount_approved: null, amount_sent: null, sent_on: null },
+  ];
+  assert.deepEqual(capitalTotals(rows, 2026), {
+    requested: { count: 2, amount: 10000 }, diligence: { count: 1, amount: 20000 }, approved: { count: 1, amount: 40000 },
+    sent: { count: 1, amount: 75000, year: 2026 }, waiting: 4,
+  });
+  const db = testDb();
+  const deal = await createDeal(db, { company: "Dinar Standard", kind: "capital" }, ME);
+  let r = await createRequest(db, { deal_id: deal.id, title: "HPDC payroll", amount: 100000, purpose: "services" }, ME);
+  r = await updateRequest(db, r.id, { status: "approved", amount_approved: 75000 }, ME, []);
+  r = await updateRequest(db, r.id, { status: "sent", sent_on: "2026-12-15" }, ME, [], "2026-12-16");
+  assert.match(requestLines([r])[0], /^- \d{4}-\d{2}-\d{2} first application for services: "HPDC payroll", asked \$100,000\. Money sent at \$75,000, \$75,000 sent on 2026-12-15\.$/);
 });
