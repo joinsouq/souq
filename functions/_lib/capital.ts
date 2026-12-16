@@ -2,8 +2,10 @@
 //
 // A request belongs to a client (a deal on the desk). It's either a brand's
 // first application or a later draw from a brand Souq already funds, and it
-// moves through four steps: Requested -> Due diligence -> Approved -> Money
-// sent, or it's Declined. Every move is written to the client's history with
+// moves through Requested -> Docs requested -> Due diligence -> Approved ->
+// Money sent, or it's Declined. A first application keeps its deal in step
+// (the deal's stage and its Asana card); a draw on a brand we already fund
+// leaves the deal where it is. Every move is written to the client's history with
 // who made it.
 //
 // The desk only keeps the record. It never moves money: "Money sent" means
@@ -18,9 +20,9 @@
 
 import type { Db } from "./deals.js";
 
-export const CAPITAL_STATUSES = ["requested", "diligence", "approved", "sent", "declined"] as const;
+export const CAPITAL_STATUSES = ["requested", "docs", "diligence", "approved", "sent", "declined"] as const;
 export type CapitalStatus = (typeof CAPITAL_STATUSES)[number];
-export const CAPITAL_LABEL: Record<CapitalStatus, string> = { requested: "Requested", diligence: "Due diligence", approved: "Approved", sent: "Money sent", declined: "Declined" };
+export const CAPITAL_LABEL: Record<CapitalStatus, string> = { requested: "Requested", docs: "Docs requested", diligence: "Due diligence", approved: "Approved", sent: "Money sent", declined: "Declined" };
 
 export type CapitalRequest = {
   id: string; deal_id: string; kind: "application" | "draw"; purpose: "inventory" | "services" | "other"; title: string;
@@ -146,7 +148,7 @@ export async function updateRequest(db: Db, id: string, patch: RequestPatch, who
       else next.sent_on = day;
       if (before.status !== "sent") { next.sent_by = who; said.push(`Capital request marked as money sent: ${next.title} (${usd(next.amount_sent ?? null)} on ${next.sent_on})`); }
     } else {
-      // Back to Requested or Due diligence: any decision is taken off.
+      // Back to Requested, Docs requested or Due diligence: any decision is taken off.
       next.amount_approved = null; next.decided_at = null; next.decided_by = null; next.decline_reason = null; next.amount_sent = null; next.sent_on = null; next.sent_by = null;
       if (to !== before.status) said.push(`Capital request moved to ${CAPITAL_LABEL[to]}: ${next.title}`);
     }
@@ -178,10 +180,11 @@ export function capitalTotals(rows: Pick<CapitalRequest, "status" | "amount" | "
   return {
     requested: { count: at("requested").length, amount: sum(at("requested"), (r) => r.amount) },
     diligence: { count: at("diligence").length, amount: sum(at("diligence"), (r) => r.amount) },
+    docs: { count: at("docs").length, amount: sum(at("docs"), (r) => r.amount) },
     // Approved and waiting on the wire: the number someone has to act on.
     approved: { count: at("approved").length, amount: sum(at("approved"), (r) => r.amount_approved) },
     sent: { count: sentThisYear.length, amount: sum(sentThisYear, (r) => r.amount_sent), year },
-    waiting: at("requested").length + at("diligence").length + at("approved").length,
+    waiting: at("requested").length + at("docs").length + at("diligence").length + at("approved").length,
   };
 }
 
@@ -217,3 +220,36 @@ export async function settleMoneyAsk(db: Db, mailbox: string, threadId: string, 
 export const clientEmails = async (db: Db, dealId: string) =>
   (await db.prepare("SELECT mailbox, thread_id, subject, from_name, last_at, gist, owe, owe_side FROM mail_threads WHERE deal_id = ? AND state = 'deal' ORDER BY last_at DESC LIMIT 6").bind(dealId)
     .all<{ mailbox: string; thread_id: string; subject: string | null; from_name: string | null; last_at: string | null; gist: string | null; owe: string | null; owe_side: string | null }>()).results;
+
+
+// ---- Keeping a first application's deal in step ------------------------------------------------
+
+/**
+ * The deal stage a first application's move should bring its deal to, or null to leave the deal alone.
+ * Draws never move the deal (the brand is already funded), and neither does any request on a live deal.
+ * The deal only ever moves forward through the pipeline this way, except a decline, which closes it.
+ */
+export function dealStageFor(r: Pick<CapitalRequest, "kind" | "status">, dealStage: string): string | null {
+  if (r.kind !== "application" || ["live", "passed", "rejected"].includes(dealStage)) return null;
+  const order = ["new", "intro", "documents", "underwriting", "proposal", "closing", "live"];
+  const want = ({ docs: "documents", diligence: "underwriting", sent: "live", declined: "rejected" } as Record<string, string>)[r.status];
+  if (!want) return null;
+  if (want === "rejected") return want;
+  return order.indexOf(want) > order.indexOf(dealStage) ? want : null;
+}
+
+/**
+ * A founder pressed "Send to Souq" on their upload page. For a brand already live, the uploads are for a draw:
+ * its requests waiting on documents move to Due diligence and the deal stays Live. Returns whether the deal is
+ * live, so the upload page knows to leave the Asana card where it is. (A first application moves with its card.)
+ */
+export async function uploadsArrived(db: Db, asanaGid: string, who = "Founder upload"): Promise<boolean> {
+  const deal = await db.prepare("SELECT id, stage FROM deals WHERE asana_gid = ?").bind(asanaGid).first<{ id: string; stage: string }>();
+  if (!deal || deal.stage !== "live") return false;
+  const waiting = (await db.prepare("SELECT id, title FROM capital_requests WHERE deal_id = ? AND status = 'docs'").bind(deal.id).all<{ id: string; title: string }>()).results;
+  for (const r of waiting) {
+    await db.prepare("UPDATE capital_requests SET status = 'diligence', updated_at = ? WHERE id = ? AND status = 'docs'").bind(nowIso(), r.id).run();
+    await log(db, deal.id, who, `Documents uploaded. Capital request moved to Due diligence: ${r.title}`);
+  }
+  return true;
+}

@@ -6,11 +6,11 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
-import { createDeal, getDeal, listDeals, syncCard, cleanInput, docsRequest, uploadLinkFrom, setDealMeta, SENT_MARK } from "../functions/_lib/deals.ts";
+import { createDeal, getDeal, listDeals, updateDeal, syncCard, cleanInput, docsRequest, uploadLinkFrom, setDealMeta, SENT_MARK } from "../functions/_lib/deals.ts";
 import { noteText, callPrompt, parseCall, saveCallRead, listOpenFollowups, listDealFollowups, doneFollowup, syncCalls, CallsError } from "../functions/_lib/calls.ts";
 import { gaps, tidyPrompt, parseSuggestions } from "../functions/_lib/tidy.ts";
 import { buildBrief, readPrompt, parseReadings, saveReading } from "../functions/_lib/mail.ts";
-import { createRequest, updateRequest, listRequests, listDealRequests, capitalTotals, requestLines, approverList, canDecide, CapitalError, listMoneyAsks, settleMoneyAsk, clientEmails } from "../functions/_lib/capital.ts";
+import { createRequest, updateRequest, listRequests, listDealRequests, capitalTotals, requestLines, approverList, canDecide, CapitalError, listMoneyAsks, settleMoneyAsk, clientEmails, dealStageFor, uploadsArrived } from "../functions/_lib/capital.ts";
 
 const ME = "amna@joinsouq.com";
 const AHMAD = "ahmad@souq.capital";
@@ -359,6 +359,7 @@ test("capital: the totals, and what Claude is told about a client's requests", a
   const rows = [
     { status: "requested", amount: 10000, amount_approved: null, amount_sent: null, sent_on: null },
     { status: "requested", amount: null, amount_approved: null, amount_sent: null, sent_on: null },
+    { status: "docs", amount: 7000, amount_approved: null, amount_sent: null, sent_on: null },
     { status: "diligence", amount: 20000, amount_approved: null, amount_sent: null, sent_on: null },
     { status: "approved", amount: 50000, amount_approved: 40000, amount_sent: null, sent_on: null },
     { status: "sent", amount: 80000, amount_approved: 75000, amount_sent: 75000, sent_on: "2026-03-02" },
@@ -366,8 +367,8 @@ test("capital: the totals, and what Claude is told about a client's requests", a
     { status: "declined", amount: 999999, amount_approved: null, amount_sent: null, sent_on: null },
   ];
   assert.deepEqual(capitalTotals(rows, 2026), {
-    requested: { count: 2, amount: 10000 }, diligence: { count: 1, amount: 20000 }, approved: { count: 1, amount: 40000 },
-    sent: { count: 1, amount: 75000, year: 2026 }, waiting: 4,
+    requested: { count: 2, amount: 10000 }, docs: { count: 1, amount: 7000 }, diligence: { count: 1, amount: 20000 }, approved: { count: 1, amount: 40000 },
+    sent: { count: 1, amount: 75000, year: 2026 }, waiting: 5,
   });
   const db = testDb();
   const deal = await createDeal(db, { company: "Dinar Standard", kind: "capital" }, ME);
@@ -413,4 +414,59 @@ test("capital mail: asks show on the Capital tab until they're logged or set asi
   assert.deepEqual([t.money_done, t.money_what], ["Spring PO (logged)", null], "remembered so it isn't raised again");
   await assert.rejects(settleMoneyAsk(db, ME, "nope", "x"), (e) => e instanceof CapitalError && e.status === 404);
   assert.deepEqual((await clientEmails(db, veiled.id)).map((e) => [e.thread_id, e.owe]), [["b", "Send the term sheet"], ["a", null]]);
+});
+
+test("capital: open requests follow their deal into and out of diligence, decisions never move", async () => {
+  const db = testDb();
+  const deal = await createDeal(db, { company: "LaunchGood", kind: "capital", stage: "new" }, ME);
+  const a = await createRequest(db, { deal_id: deal.id, title: "Seasonal payroll", amount: 600000 }, ME);
+  const b = await createRequest(db, { deal_id: deal.id, title: "Earlier draw", amount: 10000, kind: "draw" }, ME);
+  const c = await createRequest(db, { deal_id: deal.id, title: "A draw in waiting", amount: 5000, kind: "draw" }, ME);
+  await updateRequest(db, b.id, { status: "approved", amount_approved: 10000 }, ME, []);
+  const status = async (id) => (await db.prepare("SELECT status FROM capital_requests WHERE id = ?").bind(id).first()).status;
+
+  await updateDeal(db, deal.id, { stage: "underwriting" }, "Asana");
+  assert.deepEqual([await status(a.id), await status(b.id), await status(c.id)], ["diligence", "approved", "requested"], "only the first application follows the deal");
+  assert.ok((await getDeal(db, deal.id)).events.some((e) => e.text === "Capital request moved to Due diligence with the deal: Seasonal payroll"));
+  await updateDeal(db, deal.id, { stage: "proposal" }, ME);
+  assert.equal(await status(a.id), "diligence", "already there: nothing to do");
+  await updateDeal(db, deal.id, { stage: "documents" }, ME);
+  assert.equal(await status(a.id), "docs", "Documents requested on the deal is Docs requested here");
+  await updateDeal(db, deal.id, { stage: "intro" }, ME);
+  assert.equal(await status(a.id), "requested", "back before diligence");
+  await updateDeal(db, deal.id, { stage: "rejected" }, ME);
+  assert.deepEqual([await status(a.id), await status(b.id)], ["requested", "approved"], "rejecting the deal declines nothing by itself");
+});
+
+test("capital: a first application's move says where its deal goes; draws and live deals stay put", () => {
+  const app = (status) => ({ kind: "application", status });
+  assert.equal(dealStageFor(app("docs"), "new"), "documents");
+  assert.equal(dealStageFor(app("docs"), "intro"), "documents");
+  assert.equal(dealStageFor(app("diligence"), "documents"), "underwriting");
+  assert.equal(dealStageFor(app("diligence"), "proposal"), null, "never pulls a deal backwards");
+  assert.equal(dealStageFor(app("approved"), "underwriting"), null, "approving doesn't move the deal");
+  assert.equal(dealStageFor(app("sent"), "closing"), "live", "money sent: the brand is funded");
+  assert.equal(dealStageFor(app("declined"), "underwriting"), "rejected");
+  assert.equal(dealStageFor(app("requested"), "documents"), null);
+  assert.equal(dealStageFor({ kind: "draw", status: "docs" }, "live"), null, "draws never move the deal");
+  assert.equal(dealStageFor(app("docs"), "live"), null);
+  assert.equal(dealStageFor(app("diligence"), "rejected"), null, "a closed deal isn't reopened from here");
+});
+
+test("capital: uploads from a live brand move its draw on and leave the deal live", async () => {
+  const db = testDb();
+  const live = await createDeal(db, { company: "Noun", kind: "capital", stage: "live" }, ME);
+  await db.prepare("UPDATE deals SET asana_gid = 'g-live' WHERE id = ?").bind(live.id).run();
+  const draw = await createRequest(db, { deal_id: live.id, title: "Spring PO", amount: 40000 }, ME);
+  await updateRequest(db, draw.id, { status: "docs" }, ME, []);
+  const other = await createRequest(db, { deal_id: live.id, title: "Not asked for docs", amount: 1 }, ME);
+  assert.equal(await uploadsArrived(db, "g-live"), true);
+  const st = async (id) => (await db.prepare("SELECT status FROM capital_requests WHERE id = ?").bind(id).first()).status;
+  assert.deepEqual([await st(draw.id), await st(other.id), (await getDeal(db, live.id)).deal.stage], ["diligence", "requested", "live"]);
+  assert.ok((await getDeal(db, live.id)).events.some((e) => e.text === "Documents uploaded. Capital request moved to Due diligence: Spring PO"));
+
+  const fresh = await createDeal(db, { company: "Hearthy", kind: "capital", stage: "documents" }, ME);
+  await db.prepare("UPDATE deals SET asana_gid = 'g-new' WHERE id = ?").bind(fresh.id).run();
+  assert.equal(await uploadsArrived(db, "g-new"), false, "a first application moves with its Asana card instead");
+  assert.equal(await uploadsArrived(db, "g-unknown"), false);
 });

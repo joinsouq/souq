@@ -186,6 +186,21 @@ export function documentsRequest(opts: { to: string; name: string; company: stri
   };
 }
 
+/** A brand Souq already funds asked for more: the same private upload page, for this request. */
+export function drawDocumentsRequest(opts: { to: string; name: string; company: string; link: string; what: string; needed: string[] }): Email {
+  return {
+    to: opts.to,
+    subject: "Documents for your next Souq funding",
+    paragraphs: [
+      `Hi ${firstName(opts.name)},`,
+      `Thanks for the request${opts.what ? ` for ${opts.what}` : ""}. To review it, please upload your latest documents on the same private page you used before:`,
+      opts.needed.map((n) => `• ${n}`).join("\n"),
+      `Upload them here. We'll email you a code to open it:\n${opts.link}`,
+      "Anything you've already sent stays there, so just add what's new. If you have a question, reply to this email.",
+    ],
+  };
+}
+
 /** The one-time code that opens a founder's document page. */
 export function accessCode(opts: { to: string; name: string; code: string }): Email {
   return {

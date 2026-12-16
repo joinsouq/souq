@@ -38,10 +38,10 @@ import { bindEnv } from "../../_lib/env.js";
 import { adminList, isAdmin, verifyGoogleToken, newSession, readSession, cookieFrom, sessionCookie } from "../../_lib/adminAuth.js";
 import { listDeals, getDeal, createDeal, updateDeal, addNote, logEvent, syncCard, cleanInput, draftPrompt, parseDraft, DealError, type Db } from "../../_lib/deals.js";
 import { listPipelineCards, askClaude, askClaudeChat, getTask, taskComments, saveDoc } from "../../_lib/services.js";
-import { mirrorToAsana, sendDocsRequest, checkMail, checkCalls, callsOn, addCallNotes, filesFor, folderCandidates, suggestFor } from "../../_lib/deskwork.js";
+import { mirrorToAsana, sendDocsRequest, capitalMoved, checkMail, checkCalls, callsOn, addCallNotes, filesFor, folderCandidates, suggestFor } from "../../_lib/deskwork.js";
 import { listOpenFollowups, listDealFollowups, doneFollowup } from "../../_lib/calls.js";
 import { docSlotsFor } from "../../../artifacts/souq-capital/src/intake/forms.js";
-import { CapitalError, approverList, canDecide, createRequest, updateRequest, listRequests, listDealRequests, capitalTotals, requestLines, listMoneyAsks, settleMoneyAsk, clientEmails } from "../../_lib/capital.js";
+import { CapitalError, approverList, canDecide, createRequest, updateRequest, listRequests, listDealRequests, capitalTotals, requestLines, listMoneyAsks, settleMoneyAsk, clientEmails, type CapitalRequest } from "../../_lib/capital.js";
 import { filesToBlocks, loadSkill, type Block } from "../../_lib/underwrite.js";
 import { ChatError, cleanMessages, driveRef, readable, folderGuess, pickPrompt, parsePick, parseSkill, isSkill, withSkill, SKILLS, filesToOpen, clientPack, allClientsPack, chatSystem, type DocFile, type SkillName } from "../../_lib/chat.js";
 import {
@@ -133,7 +133,14 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
     // ---- Deals -------------------------------------------------------------
     if (head === "deals" && !id) {
       if (method === "GET") return json(200, { deals: await listDeals(db) });
-      if (method === "POST") return json(201, { deal: await createDeal(db, cleanInput(body, team), me) });
+      if (method === "POST") {
+        const deal = await createDeal(db, cleanInput(body, team), me);
+        // A funding deal is a capital request: it starts in the Capital stream, the same as one from the website.
+        if (deal.kind === "capital" && !["live", "passed", "rejected"].includes(deal.stage)) {
+          await createRequest(db, { deal_id: deal.id, kind: "application", amount: deal.amount, title: deal.ask || "Funding application" }, me).catch((e) => console.error("capital request add failed", e));
+        }
+        return json(201, { deal });
+      }
     }
     if (head === "deals" && id && !tail) {
       if (method === "GET") return json(200, { ...(await getDeal(db, id)), threads: await dealThreads(db, id, me), followups: await listDealFollowups(db, id), capital: await listDealRequests(db, id).catch(() => []) });
@@ -178,7 +185,13 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
         if (!r) return json(404, { error: "That request isn't there any more." });
         return json(200, { emails: await clientEmails(db, r.deal_id) });
       }
-      if (id && method === "PATCH") return json(200, { request: await updateRequest(db, id, body, me, approvers) });
+      if (id && method === "PATCH") {
+        const before = await db.prepare("SELECT * FROM capital_requests WHERE id = ?").bind(id).first<CapitalRequest>();
+        const request = await updateRequest(db, id, body, me, approvers);
+        // A first application brings its deal, Asana card and founder email along; a draw emails its own upload request.
+        const sync = before ? await capitalMoved(db, before, request, me).catch((e) => { console.error("capital sync failed", id, e); return { docs: "failed", asana: null }; }) : { docs: null, asana: null };
+        return json(200, { request, ...sync });
+      }
     }
 
     // Fill in the blanks: what this deal is missing, Claude's suggestions, and candidate Drive folders. Saves nothing.

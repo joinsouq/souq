@@ -216,7 +216,36 @@ export async function updateDeal(db: Db, id: string, patch: DealInput, who: stri
     db.prepare(`UPDATE deals SET ${changed.map((k) => `${k} = ?`).join(", ")}, updated_at = ? WHERE id = ?`).bind(...changed.map((k) => patch[k] ?? null), at, id),
     eventStmt(db, id, who, "change", lines.join(" · "), at),
   ]);
+  // Its capital requests follow the deal into (or out of) diligence.
+  if (changed.includes("stage") && patch.stage) await followDealStage(db, id, patch.stage, who).catch((e) => console.error("capital follow failed", e));
   return { deal: { ...before, ...patch, updated_at: at } as Deal, before, changed };
+}
+
+/** Where a capital request stands for a deal at each stage, before anyone decides on it. */
+const CAPITAL_STEP_FOR_STAGE: Partial<Record<Stage, "requested" | "docs" | "diligence">> = {
+  new: "requested", intro: "requested", documents: "docs",
+  underwriting: "diligence", proposal: "diligence", closing: "diligence",
+};
+
+/**
+ * When a deal moves (on the desk or in Asana), its open first application follows: New and Intro call are
+ * Requested, Documents requested is Docs requested, Diligence through Signing is Due diligence. Draws on a
+ * brand already funded don't follow the deal. A request someone already approved, declined or marked sent
+ * is a decision, so it never moves on its own, and nothing is approved or declined this way.
+ */
+export async function followDealStage(db: Db, dealId: string, stage: Stage, who: string) {
+  const step = CAPITAL_STEP_FOR_STAGE[stage];
+  if (!step) return 0;
+  const open = (await db.prepare("SELECT id, title FROM capital_requests WHERE deal_id = ? AND kind = 'application' AND status IN ('requested', 'docs', 'diligence') AND status <> ?").bind(dealId, step).all<{ id: string; title: string }>()).results;
+  const label = { requested: "Requested", docs: "Docs requested", diligence: "Due diligence" }[step];
+  const at = nowIso();
+  for (const r of open) {
+    await db.batch([
+      db.prepare("UPDATE capital_requests SET status = ?, updated_at = ? WHERE id = ?").bind(step, at, r.id),
+      eventStmt(db, dealId, who, "change", `Capital request moved to ${label} with the deal: ${r.title}`.slice(0, 500), at),
+    ]);
+  }
+  return open.length;
 }
 
 export async function addNote(db: Db, id: string, text: unknown, who: string): Promise<DealEvent[]> {

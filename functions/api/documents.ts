@@ -10,6 +10,8 @@
 //                              what's missing on the Asana card, moves the card,
 //                              then runs the Claude underwriting draft
 
+import { uploadsArrived } from "../_lib/capital.js";
+import type { Db } from "../_lib/deals.js";
 import { ALL_DOC_SLOTS, docSlotsFor, docPathFromNotes, DOC_QUESTIONS, DOC_SECTIONS, MAX_FILE_MB, validate, toText, type IntakeForm, type Answers } from "../../artifacts/souq-capital/src/intake/forms.js";
 import {
   parseRef, verify, getTask, siteOrigin, ensureFolder, startUpload, listFiles, saveDoc, comment, moveTo, setWaitingOn, folderUrl, SECTIONS,
@@ -140,7 +142,10 @@ export const onRequest: PagesFunction<Record<string, string>> = async ({ request
         `Founder uploaded documents (${submitted} ET). ${files.length} file(s), in the private folder: ${folderUrl(parsed.folder)}\n\nReceived:\n${received}` +
           (missing.length ? `\n\nStill missing (required):\n${missingText}` : (path === "accelerator" ? "\n\nAll required documents are in. Ready for review." : "\n\nAll required documents are in. Ready for the full underwrite.")),
       );
-      await moveTo(parsed.task, SECTIONS.diligence);
+      // A brand already live is uploading for a draw: its card stays in Live and only the draw moves on.
+      const deskDb = (env as unknown as { DB?: Db }).DB;
+      const live = deskDb ? await uploadsArrived(deskDb, parsed.task).catch((e) => { console.error("capital upload update failed", e); return false; }) : false;
+      if (!live) await moveTo(parsed.task, SECTIONS.diligence);
       await setWaitingOn(parsed.task, missing.length ? "Founder" : "Souq").catch((e) => console.error("waiting-on update failed", e));
       }
 

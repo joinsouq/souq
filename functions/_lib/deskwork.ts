@@ -3,8 +3,9 @@
 
 import { docSlotsFor } from "../../artifacts/souq-capital/src/intake/forms.js";
 import { askClaude, askClaudeChat, moveTo, setWaitingOn, sectionForStage, getTask, updateNotes, comment, taskComments, listTree, fileMeta, searchFolders, folderUrl } from "./services.js";
-import { documentsRequest, sendEmail } from "./email.js";
+import { documentsRequest, drawDocumentsRequest, sendEmail } from "./email.js";
 import { filesToBlocks, type Block } from "./underwrite.js";
+import { dealStageFor, type CapitalRequest } from "./capital.js";
 import { listDeals, getDeal, updateDeal, logEvent, addNote, cleanInput, docsRequest, setDealMeta, SENT_MARK, type Db, type Deal } from "./deals.js";
 import {
   syncMailbox, unjudged, dealThreadsToRead, fetchTexts, guessPrompt, parseGuesses, saveGuess, readPrompt, parseReadings, saveReading, listDealThreads,
@@ -85,6 +86,48 @@ export async function sendDocsRequest(db: Db, deal: Deal, who: string): Promise<
     await comment(card, `Upload link emailed to ${plan.to} from the Deal Desk. They'll get a code to open it.`).catch(() => {});
     await setWaitingOn(card, "Founder").catch(() => {});
   }
+  return "emailed";
+}
+
+// ---- Capital: a request moves, and its deal, card and founder follow ---------------------
+
+/**
+ * After a capital request moves on the Capital tab:
+ * - a first application brings its deal (and the Asana card) along: Docs requested moves the deal to
+ *   Documents requested, which emails the founder their upload link once, exactly as moving the deal does;
+ *   Due diligence moves it to Diligence; Money sent makes it Live; Declined rejects it.
+ * - a draw on a brand already funded leaves the deal and card where they are. Docs requested emails the
+ *   founder the same private upload page, for this request.
+ */
+export async function capitalMoved(db: Db, before: CapitalRequest, r: CapitalRequest, who: string): Promise<{ docs: string | null; asana: string | null }> {
+  if (before.status === r.status) return { docs: null, asana: null };
+  const { deal } = await getDeal(db, r.deal_id);
+  const stage = dealStageFor(r, deal.stage);
+  if (stage) {
+    const { deal: moved, changed } = await updateDeal(db, deal.id, { stage: stage as Deal["stage"] }, who);
+    const docs = changed.includes("stage") && moved.stage === "documents" ? await sendDocsRequest(db, moved, who) : null;
+    return { docs, asana: await mirrorToAsana(db, moved, changed) };
+  }
+  if (r.status === "docs" && r.kind === "draw") return { docs: await sendDrawDocs(db, deal, r, who), asana: null };
+  return { docs: null, asana: null };
+}
+
+async function sendDrawDocs(db: Db, deal: Deal, r: CapitalRequest, who: string): Promise<string> {
+  if (!deal.upload_link) return "no-link";
+  if (!deal.contact_email) return "no-email";
+  if (!process.env.RESEND_API_KEY) return "no-email-service";
+  try {
+    await sendEmail(drawDocumentsRequest({
+      to: deal.contact_email, name: deal.contact_name || deal.company, company: deal.company, link: deal.upload_link,
+      what: r.title, needed: docSlotsFor("funding").filter((s) => s.required).map((s) => s.label),
+    }));
+  } catch (e) {
+    console.error("draw docs email failed", r.id, e);
+    await logEvent(db, deal.id, "Deal Desk", `Couldn't email ${deal.contact_email} their upload link for: ${r.title}`).catch(() => {});
+    return "failed";
+  }
+  await logEvent(db, deal.id, who, `Emailed ${deal.contact_email} their upload link for: ${r.title}`).catch(() => {});
+  if (deal.asana_gid && asanaOn()) await comment(deal.asana_gid, `Upload link emailed to ${deal.contact_email} from the Deal Desk for a new capital request: ${r.title}.`).catch(() => {});
   return "emailed";
 }
 

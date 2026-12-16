@@ -685,7 +685,7 @@ function Inbox({ mail, deals, checking, onCheck, onAdd, onChanged, onFail }: {
 
 // ---- Capital: every request for money, from the ask to the wire ---------------------------
 
-type CapStatus = "requested" | "diligence" | "approved" | "sent" | "declined";
+type CapStatus = "requested" | "docs" | "diligence" | "approved" | "sent" | "declined";
 type CapRequest = {
   id: string; deal_id: string; company: string; kind: "application" | "draw"; purpose: "inventory" | "services" | "other"; title: string;
   amount: number | null; status: CapStatus; amount_approved: number | null; decided_at: string | null; decided_by: string | null; decline_reason: string | null;
@@ -696,13 +696,13 @@ type MoneyAsk = { mailbox: string; thread_id: string; deal_id: string; company: 
 type ClientEmail = { mailbox: string; thread_id: string; subject: string | null; from_name: string | null; last_at: string | null; gist: string | null; owe: string | null; owe_side: string | null };
 type CapData = {
   requests: CapRequest[]; can_decide: boolean; approvers: string[]; asks?: MoneyAsk[];
-  totals: Record<"requested" | "diligence" | "approved", { count: number; amount: number }> & { sent: { count: number; amount: number; year: number }; waiting: number };
+  totals: Record<"requested" | "docs" | "diligence" | "approved", { count: number; amount: number }> & { sent: { count: number; amount: number; year: number }; waiting: number };
   unstarted: { id: string; company: string; amount: number | null; stage: Stage; ask: string | null }[];
 };
 type CapSeed = { deal_id?: string; title?: string; amount?: number | null; from?: { mailbox: string; thread_id: string } };
-const CAP_STEPS: CapStatus[] = ["requested", "diligence", "approved", "sent"];
-const CAP_LABEL: Record<CapStatus, string> = { requested: "Requested", diligence: "Due diligence", approved: "Approved", sent: "Money sent", declined: "Declined" };
-const CAP_HINT: Record<CapStatus, string> = { requested: "Asked for, not looked at yet", diligence: "Being checked", approved: "Approved, waiting on the wire", sent: "Went out in the last 60 days", declined: "" };
+const CAP_STEPS: CapStatus[] = ["requested", "docs", "diligence", "approved", "sent"];
+const CAP_LABEL: Record<CapStatus, string> = { requested: "Requested", docs: "Docs requested", diligence: "Due diligence", approved: "Approved", sent: "Money sent", declined: "Declined" };
+const CAP_HINT: Record<CapStatus, string> = { requested: "Asked for, not looked at yet", docs: "Waiting on their upload", diligence: "Being checked", approved: "Approved, waiting on the wire", sent: "Went out in the last 60 days", declined: "" };
 const PURPOSE_LABEL = { inventory: "Inventory", services: "Services or payroll", other: "Other" } as const;
 /** Exact dollars. A wire of $78,371 should never read as $78.4K. */
 const usd = (n: number | null | undefined) => (n == null ? "" : `$${n.toLocaleString("en-US")}`);
@@ -745,12 +745,13 @@ function Capital({ me, deals, onOpenDeal, onAsk, onAuth }: { me: Me; deals: Deal
   const by = (s: CapStatus) => data.requests.filter((r) => r.status === s).sort((a, b) => a.updated_at.localeCompare(b.updated_at));
   const recent = (r: CapRequest) => daysIn(r.updated_at) <= 60;
   const history = [...by("sent").filter((r) => !recent(r)), ...by("declined")].sort((a, b) => b.updated_at.localeCompare(a.updated_at));
-  const inMotion = t.requested.amount + t.diligence.amount + t.approved.amount;
-  const stale = [...by("requested"), ...by("diligence")].filter((r) => daysIn(r.updated_at) >= STALE_DAYS);
+  const inMotion = t.requested.amount + (t.docs?.amount ?? 0) + t.diligence.amount + t.approved.amount;
+  const stale = [...by("requested"), ...by("docs"), ...by("diligence")].filter((r) => daysIn(r.updated_at) >= STALE_DAYS);
   const mailOn = me.mail?.connected;
   const asksFor = new Set(asks.map((a) => a.deal_id));
   const flow: { s: CapStatus; amount: number; count: number }[] = [
     { s: "requested", amount: t.requested.amount, count: t.requested.count },
+    { s: "docs", amount: t.docs?.amount ?? 0, count: t.docs?.count ?? 0 },
     { s: "diligence", amount: t.diligence.amount, count: t.diligence.count },
     { s: "approved", amount: t.approved.amount, count: t.approved.count },
     { s: "sent", amount: t.sent.amount, count: t.sent.count },
@@ -872,7 +873,7 @@ function Capital({ me, deals, onOpenDeal, onAsk, onAuth }: { me: Me; deals: Deal
                   <p className="dd-small dd-muted">{sum ? `${usd(sum)} · ` : ""}{CAP_HINT[step]}</p>
                 </header>
                 {list.map((r) => {
-                  const late = (step === "requested" || step === "diligence") && daysIn(r.updated_at) >= STALE_DAYS;
+                  const late = (step === "requested" || step === "docs" || step === "diligence") && daysIn(r.updated_at) >= STALE_DAYS;
                   return (
                     <button key={r.id} type="button" className={`dd-cap-card${step === "approved" ? " dd-cap-card-due" : ""}`} onClick={() => setOpenId(r.id)}>
                       <span className="dd-cap-card-top">
@@ -970,6 +971,17 @@ function CapitalClients({ requests, asks, onOpen, onDeal }: { requests: CapReque
 }
 
 /** One request: what it is, where it stands, the next move, and the client's emails. */
+/** What moving a request did beyond the request itself, in plain words. */
+const CAP_DOCS_SAID: Record<string, string> = {
+  emailed: "Upload link emailed to the founder.",
+  sent: "Their upload link was already emailed before, so it wasn't sent again.",
+  asana: "Asana will email the founder their upload link.",
+  "no-link": "No upload link on file for this client, so nothing was emailed. Send it from the deal once it has one.",
+  "no-email": "No contact email on the deal, so nothing was emailed. Add one on the deal and move it again.",
+  "no-email-service": "Email isn't set up on this site, so nothing was emailed.",
+  failed: "The upload link email didn't go through. Try again, or send it from the deal.",
+};
+
 function CapitalPanel({ r, canDecide, onClose, onChanged, onFail, onOpenDeal, onAsk }: {
   r: CapRequest; canDecide: boolean; onClose: () => void; onChanged: () => Promise<void> | void; onFail: (e: unknown) => void; onOpenDeal: () => void; onAsk: () => void;
 }) {
@@ -978,6 +990,7 @@ function CapitalPanel({ r, canDecide, onClose, onChanged, onFail, onOpenDeal, on
   const [errors, setErrors] = useState<FieldErrors>({});
   const [busy, setBusy] = useState(false);
   const [emails, setEmails] = useState<ClientEmail[] | null>(null);
+  const [said, setSaid] = useState("");
   const set = (k: keyof typeof f) => (e: { target: { value: string } }) => setF({ ...f, [k]: e.target.value });
   useEffect(() => {
     let live = true;
@@ -987,7 +1000,13 @@ function CapitalPanel({ r, canDecide, onClose, onChanged, onFail, onOpenDeal, on
 
   async function send(patch: Record<string, unknown>) {
     setBusy(true); setErrors({});
-    try { await api(`capital/${r.id}`, "PATCH", patch); setForm(null); await onChanged(); }
+    setSaid("");
+    try {
+      const out = await api<{ docs?: string | null; asana?: string | null }>(`capital/${r.id}`, "PATCH", patch);
+      setForm(null);
+      setSaid([out.docs ? CAP_DOCS_SAID[out.docs] || "" : "", out.asana === "updated" ? "The deal and its Asana card moved too." : ""].filter(Boolean).join(" "));
+      await onChanged();
+    }
     catch (e) { const err = e as ApiError; if (err.status === 400 && err.data?.errors) setErrors(err.data.errors); else onFail(e); }
     setBusy(false);
   }
@@ -1005,7 +1024,7 @@ function CapitalPanel({ r, canDecide, onClose, onChanged, onFail, onOpenDeal, on
         <div className="dd-cap-panel-hero">
           <Mono name={r.company} big />
           <div>
-            <p className="dd-cap-label">{r.kind === "application" ? "First round" : "Draw"} · {PURPOSE_LABEL[r.purpose]}</p>
+            <p className="dd-cap-label">{r.kind === "application" ? "First round" : "Draw on a funded brand"} · {PURPOSE_LABEL[r.purpose]}</p>
             <p className="dd-cap-lede">{r.title}</p>
           </div>
           <strong className="dd-cap-panel-amt">{usd(capAmount(r)) || "No amount"}</strong>
@@ -1022,18 +1041,22 @@ function CapitalPanel({ r, canDecide, onClose, onChanged, onFail, onOpenDeal, on
 
         {form === null && (
           <div className="dd-actions">
-            {r.status === "requested" && <button type="button" className="dd-btn dd-btn-primary" onClick={() => send({ status: "diligence" })} disabled={busy}>Start due diligence</button>}
+            {r.status === "requested" && <button type="button" className="dd-btn dd-btn-primary" onClick={() => window.confirm(`Email ${r.company} their document upload link?`) && send({ status: "docs" })} disabled={busy}>Request documents</button>}
+            {r.status === "requested" && <button type="button" className="dd-btn" onClick={() => send({ status: "diligence" })} disabled={busy}>Skip to due diligence</button>}
+            {r.status === "docs" && <button type="button" className="dd-btn dd-btn-primary" onClick={() => send({ status: "diligence" })} disabled={busy}>Docs are in: start due diligence</button>}
             {r.status === "diligence" && <button type="button" className="dd-btn" onClick={onAsk}>Run due diligence in Ask</button>}
-            {(r.status === "requested" || r.status === "diligence") && <button type="button" className={`dd-btn${r.status === "diligence" ? " dd-btn-primary" : ""}`} onClick={() => open("approve")} disabled={locked}>Approve</button>}
-            {(r.status === "requested" || r.status === "diligence") && <button type="button" className="dd-btn" onClick={() => open("decline")} disabled={locked}>Decline</button>}
+            {r.status === "diligence" && <button type="button" className="dd-btn dd-btn-primary" onClick={() => open("approve")} disabled={locked}>Approve</button>}
+            {(r.status === "requested" || r.status === "docs" || r.status === "diligence") && <button type="button" className="dd-btn" onClick={() => open("decline")} disabled={locked}>Decline</button>}
             {r.status === "approved" && <button type="button" className="dd-btn dd-btn-primary" onClick={() => open("sent")} disabled={locked}>Mark money sent</button>}
-            {r.status === "diligence" && <button type="button" className="dd-link" onClick={() => send({ status: "requested" })} disabled={busy}>Back to Requested</button>}
+            {(r.status === "docs" || r.status === "diligence") && <button type="button" className="dd-link" onClick={() => send({ status: "requested" })} disabled={busy}>Back to Requested</button>}
             {r.status === "approved" && <button type="button" className="dd-link" onClick={() => send({ status: "diligence" })} disabled={busy || locked}>Take back the approval</button>}
             {r.status === "sent" && <button type="button" className="dd-link" onClick={() => send({ status: "approved" })} disabled={busy || locked}>Not sent after all</button>}
             {r.status === "declined" && <button type="button" className="dd-link" onClick={() => send({ status: "diligence" })} disabled={busy || locked}>Reopen</button>}
             <button type="button" className="dd-link" onClick={() => open("edit")}>Edit details</button>
           </div>
         )}
+        {said && <p className="dd-small dd-cap-said" role="status">{said}</p>}
+        {r.status === "docs" && form === null && <p className="dd-small dd-muted">When they press "Send to Souq" on their upload page, this moves to due diligence and Claude drafts the underwriting on its own.</p>}
         {locked && form === null && r.status !== "sent" && r.status !== "declined" && <p className="dd-small dd-muted">Approving, declining and marking money sent are for the capital approvers.</p>}
 
         {form === "approve" && (
@@ -1764,7 +1787,8 @@ function Desk({ me, onSignedOut, theme, onTheme }: { me: Me; onSignedOut: () => 
   const shownIds = shown.map((d) => d.id);
   const boardDeals = useMemo(() => {
     const term = q.trim().toLowerCase();
-    return scoped.filter((d) => !term || [d.company, d.legal_name, d.contact_name, d.contact_email, d.ask, d.next_step].some((v) => v?.toLowerCase().includes(term)));
+    // Funding deals live on the Capital tab; the Board is for everything else.
+    return scoped.filter((d) => d.kind !== "capital").filter((d) => !term || [d.company, d.legal_name, d.contact_name, d.contact_email, d.ask, d.next_step].some((v) => v?.toLowerCase().includes(term)));
   }, [scoped, q]);
   const boardIds = useMemo(() => STAGES.flatMap((st) => boardDeals.filter((d) => d.stage === st).sort(boardOrder).map((d) => d.id)), [boardDeals]);
   const openDeal = (id: string, draft = false) => { setDraftFor(draft ? id : null); setOpenId(id); };
@@ -1837,7 +1861,7 @@ function Desk({ me, onSignedOut, theme, onTheme }: { me: Me; onSignedOut: () => 
               </span>
             </div>
             <Board deals={boardDeals} onOpen={(id) => openDeal(id)} onMove={move} onFlip={flip} />
-            <p className="dd-hint dd-muted">Drag a card to another column to move it. The coral edge means we owe a reply. Click a card for everything about the deal.</p>
+            <p className="dd-hint dd-muted">Funding deals are on the Capital tab. Drag a card to another column to move it. The coral edge means we owe a reply. Click a card for everything about the deal.</p>
           </>
         )}
 

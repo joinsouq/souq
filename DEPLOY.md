@@ -256,7 +256,11 @@ Add a new file to `migrations/` (`0002_...sql`), then `pnpm deals:migrate`. To t
 
 ### Capital (requests for money)
 
-The Capital tab tracks every request for money from the ask to the wire: a brand's first funding application and each later draw from a brand Souq already funds. A request moves through Requested, Due diligence, Approved, Money sent, or it is Declined. Every move is written to the client's history with who made it.
+The Capital tab is the funding pipeline. Funding deals live there, not on the Board. It tracks every request for money from the ask to the wire: a brand's first funding application and each later draw from a brand Souq already funds. A request moves through Requested, Docs requested, Due diligence, Approved, Money sent, or it is Declined. Every move is written to the client's history with who made it.
+
+- **A first application keeps its deal in step.** Docs requested moves the deal to Documents requested, which emails the founder their upload link once (exactly as moving the deal does) and moves the Asana card. Due diligence moves it to Diligence, Money sent makes it Live, Declined rejects it. Moving the deal in Asana moves the request the same way.
+- **A draw on a brand already funded** leaves the deal Live. Docs requested emails the founder the same private upload page with a note about this request. When they press "Send to Souq", the draw moves to Due diligence, the card stays in Live, and the underwriting draft runs as usual.
+- **A funding deal added on the desk** (by hand or from the Inbox) starts its first request on its own, the same as one from the website.
 
 - **New funding applications** from the website land in Requested on their own. Anything else is logged with "New request".
 - **The desk only keeps the record.** It never moves money. "Money sent" means someone recorded that the wire went out, with the amount and the day.
