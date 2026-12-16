@@ -454,7 +454,7 @@ export async function askClaude(system: string, user: string): Promise<string | 
     method: "POST",
     headers: { "x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json" },
     body: JSON.stringify({
-      model: process.env.ANTHROPIC_MODEL || "claude-sonnet-5-5",
+      model: process.env.ANTHROPIC_MODEL || "claude-opus-5-5",
       max_tokens: 1500,
       system,
       messages: [{ role: "user", content: user }],
@@ -473,7 +473,7 @@ export async function askClaudeChat(system: string, messages: { role: "user" | "
     method: "POST",
     signal: AbortSignal.timeout(120_000),
     headers: { "x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json" },
-    body: JSON.stringify({ model: process.env.ANTHROPIC_MODEL || "claude-sonnet-5-5", max_tokens: maxTokens, system, messages }),
+    body: JSON.stringify({ model: process.env.ANTHROPIC_MODEL || "claude-opus-5-5", max_tokens: maxTokens, system, messages }),
   });
   if (!res.ok) throw new Error(`Claude ${res.status}: ${(await res.text()).slice(0, 300)}`);
   const j = (await res.json()) as any;
