@@ -745,3 +745,105 @@ select.dd-cell { padding-right: 1.4rem; cursor: pointer; }
 .dd-port-tablewrap { max-width: 100%; min-width: 0; -webkit-overflow-scrolling: touch; }
 .dd-port-addrow, .dd-port-company { justify-self: start; }
 .dd-port-tablewrap { position: relative; }
+
+/* ---- Working together on a deal: tabs, comments, to-dos ---- */
+.dd-top-fields { display: grid; gap: .9rem; }
+.dd-ptabs { display: flex; gap: .2rem; margin: 1.2rem 0 0; border-bottom: 1px solid var(--dd-line); }
+.dd-ptabs button { display: inline-flex; align-items: center; gap: .4rem; padding: .6rem .9rem; border: 0; border-bottom: 2px solid transparent; margin-bottom: -1px; background: none; color: var(--dd-muted); font: inherit; font-weight: 500; cursor: pointer; }
+.dd-ptabs button:hover { color: var(--dd-text); }
+.dd-ptabs button[aria-selected="true"] { border-bottom-color: var(--souq-coral); color: var(--dd-text); font-weight: 600; }
+.dd-ptab { display: grid; gap: 1.3rem; padding-top: 1.1rem; }
+.dd-link-quiet { padding: 0; border: 0; background: none; color: var(--dd-muted); font: inherit; font-size: 12.5px; cursor: pointer; text-decoration: underline; text-decoration-color: transparent; text-underline-offset: 3px; }
+.dd-link-quiet:hover { color: var(--dd-text); text-decoration-color: currentColor; }
+.dd-seg-sm button { min-height: 26px; padding: 0 .65rem; font-size: 12.5px; }
+
+/* The comment box and @mention picker */
+.dd-cbox { position: relative; display: grid; gap: .4rem; }
+.dd-cbox textarea { resize: vertical; min-height: 3.2rem; line-height: 1.45; }
+.dd-cbox-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: .4rem .8rem; }
+.dd-cbox-foot > span:first-child { margin-right: auto; }
+.dd-mention-pick { position: absolute; z-index: 5; top: calc(100% - 2.4rem); left: .5rem; min-width: 15rem; margin: 0; padding: .3rem; list-style: none; border: 1px solid var(--dd-line); border-radius: 12px; background: var(--dd-panel); box-shadow: 0 10px 30px rgb(0 0 0 / .18); }
+.dd-mention-pick button { display: flex; align-items: center; gap: .55rem; width: 100%; padding: .4rem .5rem; border: 0; border-radius: 8px; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.dd-mention-pick li[aria-selected="true"] button, .dd-mention-pick button:hover { background: var(--dd-raise); }
+.dd-mention-pick .dd-small { margin-left: auto; }
+.dd-mention { padding: 0 .2rem; border-radius: 5px; background: color-mix(in oklab, var(--dd-ok) 16%, transparent); font-weight: 600; }
+.dd-mention-me { background: color-mix(in oklab, var(--souq-coral) 22%, transparent); }
+
+/* The thread */
+.dd-thread { display: grid; gap: .8rem; }
+.dd-thread > header { display: flex; align-items: center; justify-content: space-between; gap: .6rem; }
+.dd-thread h3, .dd-todos h3 { margin: 0; font-size: 1rem; font-weight: 600; }
+.dd-comments { display: grid; gap: .25rem; margin: 0; padding: 0; list-style: none; }
+.dd-comment { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: .7rem; padding: .7rem .2rem; border-top: 1px solid var(--dd-line); }
+.dd-comments > .dd-comment:first-child { border-top: 0; }
+.dd-comment-pinned { padding: .75rem .8rem; border: 1px solid color-mix(in oklab, var(--souq-coral) 40%, var(--dd-line)); border-radius: 12px; background: color-mix(in oklab, var(--souq-coral) 5%, var(--dd-panel)); }
+.dd-pinned { gap: .5rem; }
+.dd-comment-body { display: grid; gap: .25rem; min-width: 0; }
+.dd-comment-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: .2rem .55rem; margin: 0; }
+.dd-comment-head strong { font-weight: 600; }
+.dd-comment-text { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.5; }
+.dd-comment-text a { color: inherit; text-decoration: underline; text-underline-offset: 3px; }
+.dd-comment-tools { display: flex; gap: .9rem; margin: .1rem 0 0; opacity: 0; transition: opacity .12s ease; }
+.dd-comment:hover .dd-comment-tools, .dd-comment:focus-within .dd-comment-tools { opacity: 1; }
+@media (hover: none) { .dd-comment-tools { opacity: 1; } }
+.dd-pin-tag { padding: .05rem .45rem; border-radius: 999px; background: color-mix(in oklab, var(--souq-coral) 20%, transparent); font-size: 11.5px; font-weight: 600; }
+.dd-av-bot { background: var(--dd-raise); color: var(--souq-coral); }
+.dd-event { display: flex; align-items: baseline; gap: .6rem; padding: .35rem .2rem .35rem .85rem; font-size: 13px; }
+.dd-event-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--dd-faint); transform: translateY(-1px); }
+
+/* To-dos */
+.dd-todos { display: grid; gap: .6rem; padding: 1rem 1.05rem; border: 1px solid var(--dd-line); border-radius: 14px; background: var(--dd-raise); }
+.dd-todos > header { display: flex; align-items: center; gap: .5rem; }
+.dd-todo-add { display: grid; grid-template-columns: minmax(0, 1fr) auto auto auto; gap: .4rem; }
+.dd-todo-add .dd-input { min-height: 34px; padding: .3rem .6rem; font-size: 13.5px; background: var(--dd-panel); }
+.dd-todo-list { display: grid; margin: 0; padding: 0; list-style: none; }
+.dd-todo { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: .55rem; padding: .3rem 0; border-top: 1px solid var(--dd-line); }
+.dd-todo-list > .dd-todo:first-child { border-top: 0; }
+.dd-todo-main { display: grid; min-width: 0; }
+.dd-todo-text { padding: .25rem .5rem; font-size: 13.5px; overflow-wrap: anywhere; }
+.dd-todo-done .dd-todo-text, .dd-todo-done .dd-todo-main .dd-cell { color: var(--dd-muted); text-decoration: line-through; }
+.dd-todo-main .dd-small { padding: 0 .5rem; }
+.dd-todo-meta { display: flex; align-items: center; gap: .2rem; }
+.dd-todo-who { width: auto; min-width: 5.5rem; font-size: 12.5px; }
+.dd-todo-nobody { color: var(--dd-muted); }
+.dd-todo-due { width: 9.2rem; font-size: 12.5px; }
+.dd-todo-late { color: var(--dd-late); border-color: color-mix(in oklab, var(--dd-late) 50%, transparent); }
+.dd-callnotes summary { cursor: pointer; list-style: none; }
+.dd-callnotes summary::-webkit-details-marker { display: none; }
+@media (max-width: 640px) {
+  .dd-todo-add { grid-template-columns: minmax(0, 1fr) auto; }
+  .dd-todo-add .dd-input:first-child { grid-column: 1 / -1; }
+  .dd-todo { grid-template-columns: auto minmax(0, 1fr); }
+  .dd-todo-meta { grid-column: 2; }
+}
+
+/* Today: yours */
+.dd-yours { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 1rem; margin-bottom: 1.4rem; }
+.dd-yours-box { display: grid; gap: .5rem; padding: 1rem 1.1rem; border: 1px solid var(--dd-line); border-radius: 16px; background: var(--dd-panel); }
+.dd-yours-box h2 { display: flex; align-items: center; gap: .5rem; margin: 0; font-size: 1rem; font-weight: 600; }
+.dd-yours-box ul { display: grid; margin: 0; padding: 0; list-style: none; }
+.dd-yours-box li > button { display: flex; align-items: center; gap: .65rem; width: 100%; padding: .5rem .3rem; border: 0; border-top: 1px solid var(--dd-line); background: none; color: inherit; font: inherit; font-size: 13.5px; text-align: left; cursor: pointer; }
+.dd-yours-box li:first-child > button { border-top: 0; }
+.dd-yours-box li > button:hover { background: var(--dd-raise); }
+.dd-yours-box li > button > span:first-child { flex: none; min-width: 6.5rem; font-size: 12.5px; }
+.dd-yours-box li > button > span:nth-child(2) { flex: 1; min-width: 0; }
+
+/* Board extras */
+.dd-kinds { display: flex; flex-wrap: wrap; gap: .35rem; margin: -.3rem 0 1rem; }
+.dd-kinds button { min-height: 30px; padding: 0 .8rem; border: 1px solid var(--dd-line); border-radius: 999px; background: var(--dd-panel); color: var(--dd-muted); font: inherit; font-size: 13px; cursor: pointer; }
+.dd-kinds button span { margin-left: .2rem; opacity: .7; font-variant-numeric: tabular-nums; }
+.dd-kinds button[aria-pressed="true"] { border-color: var(--dd-text); color: var(--dd-text); font-weight: 600; }
+.dd-bcount { display: inline-flex; align-items: center; gap: .2rem; font-size: 12px; color: var(--dd-muted); font-variant-numeric: tabular-nums; }
+.dd-bcount.dd-late { color: var(--dd-late); }
+.dd-bcard-owner { display: inline-flex; align-items: center; gap: .55rem; }
+.dd-col-add { width: 100%; min-height: 34px; margin-top: .1rem; border: 1px dashed var(--dd-line); border-radius: 12px; background: none; color: var(--dd-muted); font: inherit; font-size: 13px; cursor: pointer; opacity: .75; }
+.dd-col-add:hover { opacity: 1; border-color: var(--dd-muted); color: var(--dd-text); background: var(--dd-panel); }
+
+/* A funding deal's capital request, shown under its stage */
+.dd-capstrip { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: .4rem 1rem; margin-top: .9rem; padding: .85rem 1rem; border: 1px solid var(--dd-line); border-radius: 14px; background: var(--dd-raise);
+  --cap-req: oklch(0.65 0.035 250); --cap-docs: oklch(0.62 0.1 300); --cap-dd: oklch(0.7 0.12 72); --cap-ok: var(--dd-ok); --cap-due: var(--souq-coral); }
+.dd-capstrip > div { display: grid; gap: .2rem; min-width: 0; }
+.dd-capstrip > p { grid-column: 1 / -1; margin: 0; }
+.dd-capstrip > button { grid-row: 1; grid-column: 2; }
+.dd-capstrip-line { margin: 0; overflow-wrap: anywhere; }
+.dd-capstrip-step { display: inline-flex; align-items: center; gap: .5rem; font-size: 13px; font-weight: 600; }

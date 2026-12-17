@@ -19,7 +19,7 @@ const TEAM = [ME, AHMAD];
 function testDb() {
   const sqlite = new DatabaseSync(":memory:");
   sqlite.exec("PRAGMA foreign_keys = ON");
-  for (const f of ["0001_deal_desk.sql", "0002_mail.sql", "0003_mail_relevance.sql", "0004_mail_reading.sql", "0005_followups.sql", "0006_capital.sql", "0007_capital_mail.sql", "0008_portfolio.sql"]) sqlite.exec(readFileSync(new URL(`../migrations/${f}`, import.meta.url), "utf8"));
+  for (const f of ["0001_deal_desk.sql", "0002_mail.sql", "0003_mail_relevance.sql", "0004_mail_reading.sql", "0005_followups.sql", "0006_capital.sql", "0007_capital_mail.sql", "0008_portfolio.sql", "0009_teamwork.sql"]) sqlite.exec(readFileSync(new URL(`../migrations/${f}`, import.meta.url), "utf8"));
   const stmt = (sql, values = []) => ({
     bind: (...v) => stmt(sql, v),
     first: async () => sqlite.prepare(sql).get(...values) ?? null,
@@ -598,4 +598,67 @@ test("adding a company, and renaming one", async () => {
   assert.ok((await getDeal(db, old.id)).events.some((e) => e.text === "Renamed from Noun to Noun Naturals"));
   await assert.rejects(updateHealth(db, old.id, { company: " " }, ME), (e) => e.fields.company === "A company needs a name.");
   await assert.rejects(addCompany(db, { company: "" }, ME), (e) => e.status === 400);
+});
+
+// ---- comments and to-dos ------------------------------------------------------------------------
+import { mentionsIn, addComment, editComment, deleteComment, pinComment, mentionsFor, addTodo, updateTodo, deleteTodo, todosFor, dealTodos, activityCounts, TeamworkError } from "../functions/_lib/teamwork.ts";
+const DESK = ["amna@joinsouq.com", "ahmad@souq.capital", "safeer@souq.capital"];
+
+test("comments: @mentions match the team by first name or email, nothing else", () => {
+  assert.deepEqual(mentionsIn("@Ahmad can you check this? cc @safeer@souq.capital, and @bob", DESK), [AHMAD, "safeer@souq.capital"]);
+  assert.deepEqual(mentionsIn("email me at amna@joinsouq.com", DESK), [], "an email address in passing isn't a mention");
+  assert.deepEqual(mentionsIn("@ahmad. @AHMAD!", DESK), [AHMAD]);
+});
+
+test("comments: post, mention, edit your own, pin anyone's, delete leaves a trace", async () => {
+  const db = testDb();
+  const d = await createDeal(db, { company: "Summer Evenings", kind: "accelerator" }, ME);
+  let ev = await addComment(db, d.id, "  @Ahmad can you send proposal v2? @amna  ", ME, DESK);
+  const c = ev.find((e) => e.kind === "note");
+  assert.deepEqual([c.text, c.mentions, c.who], ["@Ahmad can you send proposal v2? @amna", AHMAD, ME], "trimmed; mentioning yourself doesn't count");
+  assert.deepEqual((await mentionsFor(db, AHMAD)).map((m) => [m.company, m.who]), [["Summer Evenings", ME]]);
+  assert.deepEqual(await mentionsFor(db, "safeer@souq.capital"), []);
+
+  await assert.rejects(editComment(db, d.id, c.id, "hijack", AHMAD, DESK), (e) => e instanceof TeamworkError && e.status === 403);
+  ev = await editComment(db, d.id, c.id, "@Safeer can you send it instead?", ME, DESK);
+  const edited = ev.find((e) => e.id === c.id);
+  assert.deepEqual([edited.text, edited.mentions, Boolean(edited.edited_at)], ["@Safeer can you send it instead?", "safeer@souq.capital", true]);
+  assert.deepEqual(await mentionsFor(db, AHMAD), [], "the mention moves with the edit");
+
+  ev = await pinComment(db, d.id, c.id, true, AHMAD);
+  assert.equal(ev.find((e) => e.id === c.id).pinned, 1, "anyone can pin");
+  await assert.rejects(deleteComment(db, d.id, c.id, AHMAD), (e) => e.status === 403);
+  ev = await deleteComment(db, d.id, c.id, ME);
+  assert.equal(ev.some((e) => e.id === c.id), false);
+  assert.ok(ev.some((e) => e.kind === "change" && e.text === "Deleted a comment" && e.who === ME));
+  await assert.rejects(addComment(db, d.id, "   ", ME, DESK), /Write the comment first/);
+  await assert.rejects(addComment(db, "nope", "hi", ME, DESK), (e) => e.status === 404);
+  await assert.rejects(pinComment(db, d.id, 99999, true, ME), (e) => e.status === 404);
+});
+
+test("to-dos: add with who and when, tick off on the record, only the adder deletes, Today shows yours", async () => {
+  const db = testDb();
+  const d = await createDeal(db, { company: "FOUND", kind: "accelerator" }, ME);
+  let list = await addTodo(db, d.id, { text: " Review Shopify numbers ", owner: "AHMAD@souq.capital", due: "2026-12-20" }, ME, DESK);
+  await addTodo(db, d.id, { text: "Book the kickoff" }, ME, DESK);
+  list = await dealTodos(db, d.id);
+  assert.deepEqual(list.map((t) => [t.text, t.owner, t.due, t.source]), [["Review Shopify numbers", AHMAD, "2026-12-20", "manual"], ["Book the kickoff", null, null, "manual"]], "dated first");
+  await assert.rejects(addTodo(db, d.id, { text: "", owner: "bob@x.com", due: "soon" }, ME, DESK), (e) => Boolean(e.fields.text && e.fields.owner && e.fields.due));
+
+  assert.deepEqual((await todosFor(db, AHMAD)).map((t) => [t.company, t.text]), [["FOUND", "Review Shopify numbers"]]);
+  const counts = await activityCounts(db);
+  assert.deepEqual(counts[d.id], { comments: 0, todos: 2, todo_due: "2026-12-20" });
+
+  const t = list[0];
+  list = await updateTodo(db, t.id, { done: true }, AHMAD, DESK);
+  assert.ok(list.find((x) => x.id === t.id).done_at);
+  assert.ok((await getDeal(db, d.id)).events.some((e) => e.text === "Done: Review Shopify numbers" && e.who === AHMAD));
+  assert.deepEqual(await todosFor(db, AHMAD), []);
+  list = await updateTodo(db, t.id, { done: false, due: "", owner: "" }, ME, DESK);
+  assert.deepEqual([list.find((x) => x.id === t.id).done_at, list.find((x) => x.id === t.id).due], [null, null]);
+
+  await assert.rejects(deleteTodo(db, t.id, AHMAD), (e) => e.status === 403);
+  list = await deleteTodo(db, t.id, ME);
+  assert.equal(list.length, 1);
+  await assert.rejects(updateTodo(db, 99999, { done: true }, ME, DESK), (e) => e.status === 404);
 });

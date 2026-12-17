@@ -254,6 +254,16 @@ Everything else on a deal (ask, deadline, owner, next step, notes) lives only on
 
 Add a new file to `migrations/` (`0002_...sql`), then `pnpm deals:migrate`. To try it locally first: `npx wrangler d1 migrations apply souq-deals --local`, then `pnpm pages:dev` and open `http://localhost:8788/admin` (put `GOOGLE_CLIENT_ID` and `ADMIN_EMAILS` in `.dev.vars`).
 
+### Comments and to-dos
+
+Every deal (accelerator, 3PL, services, capital) opens on an Activity tab, with Emails and Details beside it.
+
+- **Comments.** Anyone on the desk can comment. Type @ and a teammate's name to mention them; it shows on their Today view under "Mentioned you". You can edit or delete your own comments (a deletion leaves "Deleted a comment" in the history), and anyone can pin a comment to the top of the deal. Comments and automatic changes (stage, owner) are kept apart; "Everything" shows both.
+- **To-dos.** Add one with who it's for and when it's due. Anyone can tick one off, reassign it or change the date; ticking it off writes "Done: ..." to the history, and only the person who added a to-do can delete it. Follow-ups Claude pulls from call notes sit in the same list. Each person's open to-dos across all deals are on their Today view.
+- **The Board** has a filter by type (Accelerator, 3PL, Services, Other), shows open to-dos (☐) and comments (💬) on each card, and has "+ Add a deal" at the bottom of each column, which starts the deal in that column.
+
+Comments stay on the desk and are not copied to Asana. Tables: `deal_events` and `followups` (migration `0009_teamwork.sql`).
+
 ### Capital (requests for money)
 
 The Capital tab is the funding pipeline. Funding deals live there, not on the Board. It tracks every request for money from the ask to the wire: a brand's first funding application and each later draw from a brand Souq already funds. A request moves through Requested, Docs requested, Due diligence, Approved, Money sent, or it is Declined. Every move is written to the client's history with who made it.

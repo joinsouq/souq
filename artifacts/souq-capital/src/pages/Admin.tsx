@@ -29,12 +29,17 @@ type Deal = {
   kind: Kind; ask: string | null; amount: number | null; stage: Stage; ball: "souq" | "them"; owner: string | null; due: string | null;
   next_step: string | null; summary: string | null; source: string; asana_gid: string | null; asana_url: string | null;
   drive_url: string | null; created_at: string; updated_at: string;
+  /** From the deals list: comments, open to-dos, and the soonest due to-do. */
+  comments?: number; todos?: number; todo_due?: string | null;
 };
-type DealEvent = { id: number; at: string; who: string; kind: "note" | "change" | "created"; text: string };
+type DealEvent = { id: number; at: string; who: string; kind: "note" | "change" | "created"; text: string; edited_at?: string | null; pinned?: number; mentions?: string | null };
 type MailStatus = { ready: boolean; connected: boolean; reconnect?: boolean; synced_at?: string | null; inbox: number; team: { email: string; connected: boolean }[] };
 type Me = { email: string; team: string[]; mail?: MailStatus; calls?: boolean };
 /** Something someone said they'd do on a call, kept on the deal until it's ticked off. */
-type Followup = { id: number; deal_id: string; source: "call" | "pasted"; title: string | null; held_at: string | null; text: string; side: "us" | "them"; done_at: string | null; done_by: string | null };
+type Followup = {
+  id: number; deal_id: string; source: "call" | "pasted" | "manual"; source_id?: string | null; title: string | null; held_at: string | null; text: string; side: "us" | "them";
+  done_at: string | null; done_by: string | null; owner?: string | null; due?: string | null; created_at?: string;
+};
 const DOCS_SAID: Record<string, string> = {
   emailed: " Their upload link was emailed to them.",
   sent: "",
@@ -737,7 +742,8 @@ function Capital({ me, deals, onOpenDeal, onAsk, onAuth }: { me: Me; deals: Deal
   const [mode, setMode] = useState<"pipeline" | "clients" | "portfolio">("pipeline");
   const fail = useCallback((e: unknown) => { const err = e as ApiError; if (err.status === 401) onAuth(err.data?.clientId); else setError(err.data?.error || "That didn't go through. Try again."); }, [onAuth]);
   const load = useCallback(async () => { try { setData(await api<CapData>("capital")); setError(""); } catch (e) { fail(e); } }, [fail]);
-  useEffect(() => { load(); }, [load]);
+  // Reload when the deals change too (a deal moved in its panel moves its request), so this never shows an old step.
+  useEffect(() => { load(); }, [load, deals]);
 
   if (!data) return <p className="dd-muted dd-empty">{error || "Loading…"}</p>;
   const open = data.requests.find((r) => r.id === openId) || null;
@@ -1811,7 +1817,7 @@ const boardOrder = (a: Deal, b: Deal) =>
   (a.ball === b.ball ? 0 : a.ball === "souq" ? -1 : 1) ||
   (a.due && b.due ? a.due.localeCompare(b.due) : a.due ? -1 : b.due ? 1 : b.updated_at.localeCompare(a.updated_at));
 
-function Board({ deals, onOpen, onMove, onFlip }: { deals: Deal[]; onOpen: (id: string) => void; onMove: (d: Deal, to: Stage) => void; onFlip: (d: Deal) => void }) {
+function Board({ deals, onOpen, onMove, onFlip, onAdd }: { deals: Deal[]; onOpen: (id: string) => void; onMove: (d: Deal, to: Stage) => void; onFlip: (d: Deal) => void; onAdd: (stage: Stage) => void }) {
   const [over, setOver] = useState<Stage | null>(null);
   const [dragging, setDragging] = useState<string | null>(null);
   // Parked and Rejected start folded away so the live pipeline is what you read first.
@@ -1873,10 +1879,15 @@ function Board({ deals, onOpen, onMove, onFlip }: { deals: Deal[]; onOpen: (id: 
                     </button>
                   )}
                   {d.due && <span className={isOverdue(d) ? "dd-late" : "dd-muted"}>{dueWords(d)}</span>}
-                  <span className="dd-bcard-owner"><Avatar email={d.owner} /></span>
+                  <span className="dd-bcard-owner">
+                    {(d.todos ?? 0) > 0 && <span className={`dd-bcount${d.todo_due && d.todo_due < today() ? " dd-late" : ""}`} title={`${d.todos} open to-do${d.todos === 1 ? "" : "s"}${d.todo_due ? `, next due ${shortDate(d.todo_due)}` : ""}`}>☐ {d.todos}</span>}
+                    {(d.comments ?? 0) > 0 && <span className="dd-bcount" title={`${d.comments} comment${d.comments === 1 ? "" : "s"}`}>💬 {d.comments}</span>}
+                    <Avatar email={d.owner} />
+                  </span>
                 </footer>
               </article>
             ))}
+            {!isClosedStage(stage) && <button type="button" className="dd-col-add" onClick={() => onAdd(stage)}>+ Add a deal</button>}
           </section>
         );
       })}
@@ -1901,7 +1912,8 @@ function Desk({ me, onSignedOut, theme, onTheme }: { me: Me; onSignedOut: () => 
   const [q, setQ] = useState("");
   const [openId, setOpenId] = useState<string | null>(() => new URLSearchParams(window.location.search).get("deal"));
   const [draftFor, setDraftFor] = useState<string | null>(null);
-  const [adding, setAdding] = useState(false);
+  const [adding, setAdding] = useState<false | { kind?: Kind; stage?: Stage }>(false);
+  const [boardKind, setBoardKind] = useState<Kind | "all">("all");
   const [notice, setNotice] = useState("");
   const [undo, setUndo] = useState<Undo | null>(null);
   const [pulling, setPulling] = useState(false);
@@ -1940,7 +1952,7 @@ function Desk({ me, onSignedOut, theme, onTheme }: { me: Me; onSignedOut: () => 
     const onKey = (e: KeyboardEvent) => {
       if (openId || adding || typing(e.target) || e.metaKey || e.ctrlKey || e.altKey) return;
       if (e.key === "/") { e.preventDefault(); setView((v) => (v === "today" ? "board" : v)); setTimeout(() => search.current?.focus(), 0); }
-      if (e.key === "n") { e.preventDefault(); setAdding(true); }
+      if (e.key === "n") { e.preventDefault(); setAdding({}); }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -2106,6 +2118,11 @@ function Desk({ me, onSignedOut, theme, onTheme }: { me: Me; onSignedOut: () => 
   }, [scoped, q]);
   const boardIds = useMemo(() => STAGES.flatMap((st) => boardDeals.filter((d) => d.stage === st).sort(boardOrder).map((d) => d.id)), [boardDeals]);
   const openDeal = (id: string, draft = false) => { setDraftFor(draft ? id : null); setOpenId(id); };
+  // A funding deal lives on the Capital tab, not the Board: opened from a link (or the Board), show it over Capital.
+  useEffect(() => {
+    const d = openId && deals?.find((x) => x.id === openId);
+    if (d && d.kind === "capital" && view === "board") setView("capital");
+  }, [openId, deals, view]);
 
   return (
     <div className="dd" data-theme={theme}>
@@ -2123,7 +2140,7 @@ function Desk({ me, onSignedOut, theme, onTheme }: { me: Me; onSignedOut: () => 
         </div>
         <div className="dd-user">
           <label className="dd-check"><input type="checkbox" checked={mine} onChange={(e) => setMine(e.target.checked)} />Mine only</label>
-          <button type="button" className="dd-btn dd-btn-primary" onClick={() => setAdding(true)}>Add deal</button>
+          <button type="button" className="dd-btn dd-btn-primary" onClick={() => setAdding({})}>Add deal</button>
           <details className="dd-menu" ref={menu}>
             <summary className="dd-btn dd-btn-quiet" aria-label="More options">More</summary>
             <div className="dd-menu-list">
@@ -2174,8 +2191,16 @@ function Desk({ me, onSignedOut, theme, onTheme }: { me: Me; onSignedOut: () => 
                 {counts.open} open{total(scoped.filter(isOpen)) > 0 && <> · <strong>{money(total(scoped.filter(isOpen)))}</strong></>} · {counts.needs} need a reply
               </span>
             </div>
-            <Board deals={boardDeals} onOpen={(id) => openDeal(id)} onMove={move} onFlip={flip} />
-            <p className="dd-hint dd-muted">Funding deals are on the Capital tab. Drag a card to another column to move it. The coral edge means we owe a reply. Click a card for everything about the deal.</p>
+            <div className="dd-kinds" role="group" aria-label="Show">
+              {(["all", "accelerator", "3pl", "services", "other"] as const).map((k) => {
+                const n = k === "all" ? boardDeals.length : boardDeals.filter((d) => d.kind === k).length;
+                if (k !== "all" && !n) return null;
+                return <button key={k} type="button" aria-pressed={boardKind === k} onClick={() => setBoardKind(k)}>{k === "all" ? "All" : KIND_LABEL[k]} <span>{n}</span></button>;
+              })}
+            </div>
+            <Board deals={boardKind === "all" ? boardDeals : boardDeals.filter((d) => d.kind === boardKind)} onOpen={(id) => openDeal(id)} onMove={move} onFlip={flip}
+              onAdd={(stage) => setAdding({ stage, kind: boardKind === "all" ? "accelerator" : boardKind })} />
+            <p className="dd-hint dd-muted">Funding deals are on the Capital tab. Drag a card to another column to move it. The coral edge means we owe a reply; ☐ is open to-dos and 💬 is comments. Click a card for everything about the deal.</p>
           </>
         )}
 
@@ -2190,7 +2215,7 @@ function Desk({ me, onSignedOut, theme, onTheme }: { me: Me; onSignedOut: () => 
         {deals && view === "inbox" && (
           <Inbox
             mail={mail} deals={deals} checking={checking} onCheck={() => checkMail(false)} onFail={fail}
-            onAdd={(sd) => { setSeed(sd); setAdding(true); }}
+            onAdd={(sd) => { setSeed(sd); setAdding({}); }}
             onChanged={(opened) => { refreshMail(); if (opened) openDeal(opened); }}
           />
         )}
@@ -2198,8 +2223,8 @@ function Desk({ me, onSignedOut, theme, onTheme }: { me: Me; onSignedOut: () => 
         {deals && view === "today" && (
           <Today
             deals={scoped} me={me} mine={mine} onOpen={(id) => openDeal(id)} onFlip={flip} onDraft={(id) => openDeal(id, true)}
-            onAdd={() => setAdding(true)} onSee={(f) => { setFilter(f); setView("all"); }}
-            brief={<>{(() => {
+            onAdd={() => setAdding({})} onSee={(f) => { setFilter(f); setView("all"); }}
+            brief={<><Yours onOpen={(id) => openDeal(id)} stamp={deals.map((d) => d.updated_at).sort().pop() || ""} />{(() => {
               const thin = scoped.filter((d) => missingOn(d).length > 0).length;
               return thin > 0 && (
                 <p className="dd-tidy-nudge">
@@ -2236,7 +2261,7 @@ function Desk({ me, onSignedOut, theme, onTheme }: { me: Me; onSignedOut: () => 
                 <p>No deals on the desk yet.</p>
                 <p className="dd-muted">Add the first one, or pull the open cards in from Asana.</p>
                 <p className="dd-empty-actions">
-                  <button type="button" className="dd-btn dd-btn-primary" onClick={() => setAdding(true)}>Add deal</button>
+                  <button type="button" className="dd-btn dd-btn-primary" onClick={() => setAdding({})}>Add deal</button>
                   <button type="button" className="dd-btn" onClick={pull} disabled={pulling}>{pulling ? "Checking Asana…" : "Sync with Asana"}</button>
                 </p>
               </div>
@@ -2286,8 +2311,9 @@ function Desk({ me, onSignedOut, theme, onTheme }: { me: Me; onSignedOut: () => 
       {openId && (
         <DealPanel
           key={openId} id={openId} me={me} ids={view === "all" ? shownIds : view === "board" ? boardIds : []} autoDraft={draftFor === openId} mailOn={mail.connected}
-          onGo={(id) => openDeal(id)} onClose={() => { setOpenId(null); setDraftFor(null); }} onAuth={onSignedOut}
+          onGo={(id) => { openDeal(id); load(); }} onClose={() => { setOpenId(null); setDraftFor(null); load(); }} onAuth={onSignedOut}
           onAsk={(id) => { setAskAbout(id); setView("ask"); setOpenId(null); setDraftFor(null); }}
+          onCapital={() => { setView("capital"); setOpenId(null); setDraftFor(null); }}
           onSaved={(d, msg) => { put(d); if (msg) { setUndo(null); setNotice(msg); } }}
         />
       )}
@@ -2296,7 +2322,7 @@ function Desk({ me, onSignedOut, theme, onTheme }: { me: Me; onSignedOut: () => 
       )}
       {adding && (
         <AddDeal
-          me={me} deals={deals || []} seed={seed} onClose={() => { setAdding(false); setSeed(null); }} onAuth={onSignedOut}
+          me={me} deals={deals || []} seed={seed} start={{ kind: adding.kind ?? (view === "capital" ? "capital" : seed ? "capital" : "accelerator"), stage: adding.stage }} onClose={() => { setAdding(false); setSeed(null); }} onAuth={onSignedOut}
           onOpen={(id) => { setAdding(false); setSeed(null); openDeal(id); }}
           onAdded={(d) => { setDeals((all) => [d, ...(all || [])]); setAdding(false); if (seed) { setSeed(null); refreshMail(); } openDeal(d.id); }}
         />
@@ -2377,8 +2403,230 @@ function AutoText({ label, name, value, onSave, wide, type = "text", rows, place
 
 // ---- One deal ----------------------------------------------------------------------
 
-function DealPanel({ id, me, ids, autoDraft, mailOn, onGo, onClose, onSaved, onAuth, onAsk }: {
-  onAsk?: (id: string) => void;
+// ---- Working together on a deal: comments and to-dos ---------------------------------------
+
+/** A comment's text with @mentions of the team picked out and web links made clickable. Rendered as text, never HTML. */
+function RichText({ text, team, me }: { text: string; team: string[]; me: string }) {
+  const parts: ReactNode[] = [];
+  const re = /(https?:\/\/[^\s<]+[^\s<.,;:!?)\]'"])|(^|[^\w@.])@([\w.+-]+)/g;
+  let last = 0, m: RegExpExecArray | null, k = 0;
+  while ((m = re.exec(text))) {
+    if (m[1]) {
+      parts.push(text.slice(last, m.index));
+      parts.push(<a key={k++} href={m[1]} target="_blank" rel="noreferrer noopener">{m[1].replace(/^https?:\/\/(www\.)?/, "").slice(0, 60)}</a>);
+      last = m.index + m[1].length;
+    } else {
+      const word = m[3].toLowerCase().replace(/[.,!?;:]+$/, "");
+      const who = team.find((e) => e.toLowerCase() === word || firstName(e).toLowerCase() === word);
+      if (!who) continue;
+      const at = m.index + m[2].length;
+      parts.push(text.slice(last, at));
+      parts.push(<span key={k++} className={`dd-mention${who === me ? " dd-mention-me" : ""}`}>@{firstName(who)}</span>);
+      last = at + 1 + word.length;
+    }
+  }
+  parts.push(text.slice(last));
+  return <>{parts}</>;
+}
+
+/** A text box for comments that suggests teammates after "@". Cmd or Ctrl + Enter posts. */
+function CommentBox({ team, me, value, onChange, onSubmit, placeholder, busy, submitLabel, onCancel, autoFocus }: {
+  team: string[]; me: string; value: string; onChange: (v: string) => void; onSubmit: () => void; placeholder: string; busy?: boolean;
+  submitLabel: string; onCancel?: () => void; autoFocus?: boolean;
+}) {
+  const box = useRef<HTMLTextAreaElement>(null);
+  const [query, setQuery] = useState<string | null>(null);
+  const [pick, setPick] = useState(0);
+  const matches = query === null ? [] : team.filter((e) => e !== me && firstName(e).toLowerCase().startsWith(query.toLowerCase())).slice(0, 5);
+  function onInput(v: string) {
+    onChange(v);
+    const caret = box.current?.selectionStart ?? v.length;
+    const m = v.slice(0, caret).match(/(^|\s)@([\w.-]*)$/);
+    setQuery(m ? m[2] : null); setPick(0);
+  }
+  function insert(email: string) {
+    const el = box.current; if (!el) return;
+    const caret = el.selectionStart ?? value.length;
+    const before = value.slice(0, caret).replace(/@([\w.-]*)$/, `@${firstName(email)} `);
+    const next = before + value.slice(caret);
+    onChange(next); setQuery(null);
+    requestAnimationFrame(() => { el.focus(); el.setSelectionRange(before.length, before.length); });
+  }
+  return (
+    <div className="dd-cbox">
+      <textarea
+        ref={box} className="dd-input" rows={value.split("\n").length > 2 ? 4 : 2} value={value} placeholder={placeholder} aria-label={placeholder} autoFocus={autoFocus}
+        onChange={(e) => onInput(e.target.value)}
+        onKeyDown={(e) => {
+          if (matches.length) {
+            if (e.key === "ArrowDown") { e.preventDefault(); setPick((p) => (p + 1) % matches.length); return; }
+            if (e.key === "ArrowUp") { e.preventDefault(); setPick((p) => (p - 1 + matches.length) % matches.length); return; }
+            if (e.key === "Enter" || e.key === "Tab") { e.preventDefault(); insert(matches[pick]); return; }
+            if (e.key === "Escape") { setQuery(null); return; }
+          }
+          if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); if (value.trim()) onSubmit(); }
+          if (e.key === "Escape" && onCancel) onCancel();
+        }}
+        onBlur={() => setTimeout(() => setQuery(null), 150)}
+      />
+      {matches.length > 0 && (
+        <ul className="dd-mention-pick" role="listbox" aria-label="Mention someone">
+          {matches.map((e, i) => (
+            <li key={e} role="option" aria-selected={i === pick}><button type="button" onMouseDown={(ev) => { ev.preventDefault(); insert(e); }}><Avatar email={e} /> {firstName(e)}<span className="dd-muted dd-small">{e}</span></button></li>
+          ))}
+        </ul>
+      )}
+      <div className="dd-cbox-foot">
+        <span className="dd-small dd-muted">Type @ to mention someone. {navigator.platform.includes("Mac") ? "⌘" : "Ctrl"} + Enter to {submitLabel.toLowerCase()}.</span>
+        {onCancel && <button type="button" className="dd-link" onClick={onCancel}>Cancel</button>}
+        <button type="button" className="dd-btn dd-btn-primary dd-btn-sm" disabled={busy || !value.trim()} onClick={onSubmit}>{busy ? "Saving…" : submitLabel}</button>
+      </div>
+    </div>
+  );
+}
+
+/** One comment, with its author, when, and what you can do with it. */
+function Comment({ ev, me, team, onEdit, onDelete, onPin }: {
+  ev: DealEvent; me: string; team: string[]; onEdit: (text: string) => Promise<boolean>; onDelete: () => void; onPin: (pinned: boolean) => void;
+}) {
+  const [editing, setEditing] = useState(false);
+  const [text, setText] = useState(ev.text);
+  const [busy, setBusy] = useState(false);
+  const mine = ev.who.toLowerCase() === me.toLowerCase();
+  const person = ev.who.includes("@") ? ev.who : null;
+  return (
+    <li className={`dd-comment${ev.pinned ? " dd-comment-pinned" : ""}`}>
+      {person ? <Avatar email={person} /> : <span className="dd-av dd-av-bot" aria-hidden="true">✦</span>}
+      <div className="dd-comment-body">
+        <p className="dd-comment-head">
+          <strong>{person ? firstName(person) : ev.who}</strong>
+          <span className="dd-muted dd-small" title={new Date(ev.at).toLocaleString()}>{ago(ev.at)}{ev.edited_at ? " · edited" : ""}</span>
+          {ev.pinned ? <span className="dd-pin-tag">Pinned</span> : null}
+        </p>
+        {editing ? (
+          <CommentBox team={team} me={me} value={text} onChange={setText} placeholder="Change your comment" submitLabel="Save" busy={busy} autoFocus
+            onCancel={() => { setEditing(false); setText(ev.text); }}
+            onSubmit={async () => { setBusy(true); if (await onEdit(text)) setEditing(false); setBusy(false); }} />
+        ) : (
+          <p className="dd-comment-text"><RichText text={ev.text} team={team} me={me} /></p>
+        )}
+        {!editing && (
+          <p className="dd-comment-tools">
+            <button type="button" className="dd-link-quiet" onClick={() => onPin(!ev.pinned)}>{ev.pinned ? "Unpin" : "Pin to top"}</button>
+            {mine && <button type="button" className="dd-link-quiet" onClick={() => { setText(ev.text); setEditing(true); }}>Edit</button>}
+            {mine && <button type="button" className="dd-link-quiet" onClick={() => window.confirm("Delete this comment? The history will show that a comment was deleted.") && onDelete()}>Delete</button>}
+          </p>
+        )}
+      </div>
+    </li>
+  );
+}
+
+/** The deal's to-dos: added by hand (who and when) or pulled from calls. Tick, edit, reassign, reschedule. */
+function Todos({ items, me, team, dealName, onAdd, onChange, onDelete }: {
+  items: Followup[]; me: string; team: string[]; dealName: string;
+  onAdd: (t: { text: string; owner: string; due: string }) => Promise<boolean>;
+  onChange: (t: Followup, patch: Record<string, unknown>) => void; onDelete: (t: Followup) => void;
+}) {
+  const [text, setText] = useState("");
+  const [owner, setOwner] = useState(me);
+  const [due, setDue] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [showDone, setShowDone] = useState(false);
+  const open = items.filter((t) => !t.done_at);
+  const done = items.filter((t) => t.done_at);
+  async function add() {
+    if (!text.trim() || busy) return;
+    setBusy(true);
+    // Back to "Me" each time, so the next to-do doesn't quietly go to whoever the last one was for.
+    if (await onAdd({ text, owner, due })) { setText(""); setDue(""); setOwner(me); }
+    setBusy(false);
+  }
+  const row = (t: Followup) => {
+    const late = !t.done_at && t.due && t.due < today();
+    return (
+      <li key={t.id} className={`dd-todo${t.done_at ? " dd-todo-done" : ""}`}>
+        <input type="checkbox" className="dd-tick" checked={Boolean(t.done_at)} aria-label={t.done_at ? "Mark as not done" : "Mark as done"} onChange={(e) => onChange(t, { done: e.target.checked })} />
+        <div className="dd-todo-main">
+          {t.source === "manual" && !t.done_at
+            ? <CellText value={t.text} label="To-do" onSave={(v) => { onChange(t, { text: v }); }} />
+            : <span className="dd-todo-text">{t.source !== "manual" && <em className={t.side === "us" ? "dd-new" : "dd-why"}>{t.side === "us" ? "We owe" : "They owe"}</em>} {t.text}</span>}
+          {t.source !== "manual" && <span className="dd-small dd-muted">From {t.title || "a call"}{t.held_at ? `, ${ago(t.held_at)}` : ""}</span>}
+          {t.done_at && <span className="dd-small dd-muted">Done{t.done_by ? ` by ${firstName(t.done_by)}` : ""} {ago(t.done_at)}</span>}
+        </div>
+        {!t.done_at && (
+          <div className="dd-todo-meta">
+            <select className={`dd-input dd-cell dd-todo-who${t.owner ? "" : " dd-todo-nobody"}`} value={t.owner || ""} aria-label="Who's doing it" onChange={(e) => onChange(t, { owner: e.target.value })}>
+              <option value="">Anyone</option>
+              {team.map((e) => <option key={e} value={e}>{e === me ? "Me" : firstName(e)}</option>)}
+            </select>
+            <input className={`dd-input dd-cell dd-todo-due${late ? " dd-todo-late" : ""}`} type="date" value={t.due || ""} aria-label="Due" onChange={(e) => onChange(t, { due: e.target.value })} title={late ? "Overdue" : undefined} />
+            {t.source === "manual" && (t.source_id || "").toLowerCase() === me.toLowerCase() && <button type="button" className="dd-x" aria-label={`Delete ${t.text}`} onClick={() => onDelete(t)}>✕</button>}
+          </div>
+        )}
+      </li>
+    );
+  };
+  return (
+    <section className="dd-todos">
+      <header><h3>To-dos</h3>{open.length > 0 && <span className="dd-group-n">{open.length}</span>}</header>
+      <form className="dd-todo-add" onSubmit={(e) => { e.preventDefault(); add(); }}>
+        <input className="dd-input" value={text} onChange={(e) => setText(e.target.value)} placeholder={`Add a to-do for ${dealName}`} aria-label="New to-do" />
+        <select className="dd-input" value={owner} onChange={(e) => setOwner(e.target.value)} aria-label="For">
+          <option value="">Anyone</option>
+          {team.map((e) => <option key={e} value={e}>{e === me ? "Me" : firstName(e)}</option>)}
+        </select>
+        <input className="dd-input" type="date" value={due} onChange={(e) => setDue(e.target.value)} aria-label="Due" />
+        <button type="submit" className="dd-btn" disabled={busy || !text.trim()}>Add</button>
+      </form>
+      {open.length > 0 ? <ul className="dd-todo-list">{open.map(row)}</ul> : <p className="dd-small dd-muted">Nothing open. Add what needs doing, who's on it and when.</p>}
+      {done.length > 0 && (
+        <button type="button" className="dd-link-quiet dd-small" onClick={() => setShowDone(!showDone)}>{showDone ? "Hide" : "Show"} {done.length} done</button>
+      )}
+      {showDone && <ul className="dd-todo-list">{done.map(row)}</ul>}
+    </section>
+  );
+}
+
+/** Today's personal block: your to-dos across deals, and comments that mention you. */
+function Yours({ onOpen, stamp }: { onOpen: (id: string) => void; stamp: string }) {
+  const [data, setData] = useState<{ todos: (Followup & { company: string })[]; mentions: { id: number; deal_id: string; company: string; at: string; who: string; text: string }[] } | null>(null);
+  useEffect(() => { api("mine").then(setData).catch(() => setData({ todos: [], mentions: [] })); }, [stamp]);
+  if (!data || (!data.todos.length && !data.mentions.length)) return null;
+  return (
+    <section className="dd-yours">
+      {data.todos.length > 0 && (
+        <div className="dd-yours-box">
+          <h2>Your to-dos <span className="dd-group-n">{data.todos.length}</span></h2>
+          <ul>
+            {data.todos.slice(0, 8).map((t) => (
+              <li key={t.id}><button type="button" onClick={() => onOpen(t.deal_id)}>
+                <span className={t.due && t.due < today() ? "dd-late" : "dd-muted"}>{t.due ? (t.due < today() ? `Overdue ${shortDate(t.due)}` : t.due === today() ? "Today" : shortDate(t.due)) : "No date"}</span>
+                <span>{t.text}</span><span className="dd-muted dd-small">{t.company}</span>
+              </button></li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {data.mentions.length > 0 && (
+        <div className="dd-yours-box">
+          <h2>Mentioned you <span className="dd-group-n">{data.mentions.length}</span></h2>
+          <ul>
+            {data.mentions.slice(0, 6).map((m) => (
+              <li key={m.id}><button type="button" onClick={() => onOpen(m.deal_id)}>
+                <Avatar email={m.who.includes("@") ? m.who : null} />
+                <span><b>{m.company}</b> <span className="dd-muted">{firstName(m.who)}, {ago(m.at)}:</span> {m.text.length > 140 ? `${m.text.slice(0, 140)}…` : m.text}</span>
+              </button></li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function DealPanel({ id, me, ids, autoDraft, mailOn, onGo, onClose, onSaved, onAuth, onAsk, onCapital }: {
+  onAsk?: (id: string) => void; onCapital?: () => void;
   id: string; me: Me; ids: string[]; autoDraft?: boolean; mailOn?: boolean; onGo: (id: string) => void; onClose: () => void; onSaved: (d: Deal, notice?: string) => void; onAuth: () => void;
 }) {
   const [deal, setDeal] = useState<Deal | null>(null);
@@ -2399,6 +2647,9 @@ function DealPanel({ id, me, ids, autoDraft, mailOn, onGo, onClose, onSaved, onA
   const [callBusy, setCallBusy] = useState(false);
   const [callSaid, setCallSaid] = useState("");
   const [gmailSaved, setGmailSaved] = useState("");
+  const [tab, setTab] = useState<"activity" | "emails" | "details">(autoDraft ? "emails" : "activity");
+  const [show, setShow] = useState<"comments" | "all">("comments");
+  const [posting, setPosting] = useState(false);
 
   const fail = useCallback((e: unknown): FieldErrors => {
     const err = e as ApiError;
@@ -2422,9 +2673,11 @@ function DealPanel({ id, me, ids, autoDraft, mailOn, onGo, onClose, onSaved, onA
     setStatus("saving");
     setError("");
     try {
-      const r = await api<{ deal: Deal; events: DealEvent[]; asana: string; docs?: string | null }>(`deals/${id}`, "PATCH", patch);
+      const r = await api<{ deal: Deal; events: DealEvent[]; asana: string; docs?: string | null; capital?: CapRequest[] }>(`deals/${id}`, "PATCH", patch);
       setDeal(r.deal);
       setEvents(r.events);
+      // A funding deal's request moves with its stage: show where it landed.
+      if (r.capital) setCapital(r.capital);
       setStatus("saved");
       const docs = r.docs ? (DOCS_SAID[r.docs] || "").trim() : "";
       onSaved(r.deal, [r.asana === "failed" ? "Saved here, but the Asana card didn't update. Move it by hand." : "", docs && `${r.deal.company}: ${docs}`].filter(Boolean).join(" ") || undefined);
@@ -2470,9 +2723,17 @@ function DealPanel({ id, me, ids, autoDraft, mailOn, onGo, onClose, onSaved, onA
       return true;
     } catch (e) { fail(e); return false; }
   }
-  async function addNote(e: { preventDefault(): void }) {
-    e.preventDefault();
-    if (note.trim() && (await postNote(note))) setNote("");
+  async function addNote() {
+    if (!note.trim() || posting) return;
+    setPosting(true);
+    if (await postNote(note)) setNote("");
+    setPosting(false);
+  }
+  async function commentCall(path: string, method: string, body: unknown) {
+    try { setEvents((await api<{ events: DealEvent[] }>(`deals/${id}/notes/${path}`, method, body)).events); setError(""); return true; } catch (e) { fail(e); return false; }
+  }
+  async function todoCall(path: string, method: string, body: unknown) {
+    try { setFollowups((await api<{ followups: Followup[] }>(path, method, body)).followups); setError(""); return true; } catch (e) { fail(e); return false; }
   }
 
   async function writeDraft() {
@@ -2493,9 +2754,10 @@ function DealPanel({ id, me, ids, autoDraft, mailOn, onGo, onClose, onSaved, onA
     draftBox.current?.scrollIntoView({ block: "center" });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [autoDraft, deal]);
-  async function tick(f: Followup, done: boolean) {
-    setFollowups((all) => all.map((x) => (x.id === f.id ? { ...x, done_at: done ? new Date().toISOString() : null } : x)));
-    try { setFollowups((await api<{ followups: Followup[] }>(`followups/${f.id}/done`, "POST", { done })).followups); } catch (e) { fail(e); }
+  async function changeTodo(f: Followup, patch: Record<string, unknown>) {
+    // Ticks show at once; the list comes back from the server in its proper order.
+    if ("done" in patch) setFollowups((all) => all.map((x) => (x.id === f.id ? { ...x, done_at: patch.done ? new Date().toISOString() : null } : x)));
+    await todoCall(`todos/${f.id}`, "PATCH", patch);
   }
   async function addCall(e: FormEvent) {
     e.preventDefault();
@@ -2554,7 +2816,7 @@ function DealPanel({ id, me, ids, autoDraft, mailOn, onGo, onClose, onSaved, onA
           </p>
 
           <div className="dd-block">
-            <span className="dd-label" id="dd-stage-label">Stage</span>
+            <span className="dd-label" id="dd-stage-label">{deal.kind === "capital" ? "Deal stage (matches Asana)" : "Stage"}</span>
             <div className="dd-stages" role="group" aria-labelledby="dd-stage-label">
               {STAGES.map((s) => (
                 <button
@@ -2583,162 +2845,187 @@ function DealPanel({ id, me, ids, autoDraft, mailOn, onGo, onClose, onSaved, onA
             )}
           </div>
 
-          {isOpen(deal) && (
-            <div className="dd-block">
-              <span className="dd-label" id="dd-ball-label">Whose move</span>
-              <div className="dd-seg" role="group" aria-labelledby="dd-ball-label">
-                <button type="button" aria-pressed={deal.ball === "souq"} onClick={() => deal.ball !== "souq" && save({ ball: "souq" })}>We owe a reply</button>
-                <button type="button" aria-pressed={deal.ball === "them"} onClick={() => deal.ball !== "them" && save({ ball: "them" })}>Waiting on them</button>
+          {capital.filter((c) => c.status !== "sent" && c.status !== "declined").map((c) => (
+            <div key={c.id} className="dd-capstrip">
+              <div>
+                <span className="dd-label">Capital request</span>
+                <p className="dd-capstrip-line"><b>{c.title}</b> <span className="dd-muted">{usd(capAmount(c)) || "No amount"}</span></p>
+                <span className="dd-capstrip-step"><Track status={c.status} /> {CAP_LABEL[c.status]}</span>
               </div>
+              <p className="dd-small dd-muted">The deal stage and this request move together: New and Intro call are Requested, Documents requested is Docs requested, Diligence to Signing is Due diligence. Approving and marking money sent happen on the Capital tab.</p>
+              {onCapital && <button type="button" className="dd-btn dd-btn-sm" onClick={onCapital}>Open the Capital tab</button>}
             </div>
-          )}
+          ))}
 
-          <div className="dd-grid">
-            <AutoText label="Next step" name="next_step" value={deal.next_step} onSave={save} wide placeholder="What happens next, and who does it" />
-            <Field label="Owner">
-              <select className="dd-input" value={deal.owner ?? ""} onChange={(e) => save({ owner: e.target.value || null })}>
-                <option value="">Unassigned</option>
-                {[...new Set([...me.team, ...(deal.owner ? [deal.owner] : [])])].map((t) => <option key={t} value={t}>{firstName(t)}</option>)}
-              </select>
-            </Field>
-            <Field
-              label={deal.stage === "passed" ? "Revisit on" : "Deadline"}
-              hint={
-                <span className="dd-quick">
-                  {([["3 days", 3], ["1 week", 7], ["2 weeks", 14]] as const).map(([l, n]) => <button key={n} type="button" onClick={() => save({ due: inDays(n) })}>{l}</button>)}
-                  {deal.due && <button type="button" onClick={() => save({ due: null })}>Clear</button>}
-                </span>
-              }
-            >
-              <input className="dd-input" type="date" value={deal.due ?? ""} onChange={(e) => save({ due: e.target.value || null })} />
-            </Field>
-            <AutoText label="Amount" name="amount" value={deal.amount} onSave={save} placeholder="75k, 1.2m or 80000" />
-            <AutoText label="What they want" name="ask" value={deal.ask} onSave={save} placeholder="Revolving goods line" />
-            <AutoText label="Summary" name="summary" value={deal.summary} onSave={save} wide rows={5} placeholder="The numbers that matter, open questions, how we got here" />
-          </div>
-
-
-          <section className="dd-draft" ref={draftBox}>
-            <div className="dd-draft-top">
-              <h3>Follow-up email</h3>
-              <button type="button" className="dd-btn" onClick={writeDraft} disabled={drafting}>{drafting ? "Writing…" : draft ? "Write another" : "Draft a follow-up"}</button>
-              {onAsk && <button type="button" className="dd-btn" onClick={() => onAsk(id)}>Ask Claude about them</button>}
-            </div>
-            {!draft && !drafting && <p className="dd-muted dd-small">Claude writes a reply from this deal's details and notes. Nothing is sent: you copy it{mailOn ? ", save it to your Gmail drafts," : ""} or open it in your email.</p>}
-            {draft && (
-              <>
-                <input className="dd-input" aria-label="Subject" value={draft.subject} onChange={(e) => setDraft({ ...draft, subject: e.target.value })} placeholder="Subject" />
-                <textarea className="dd-input" aria-label="Email" rows={9} value={draft.body} onChange={(e) => setDraft({ ...draft, body: e.target.value })} />
-                <div className="dd-actions">
-                  <button type="button" className="dd-btn dd-btn-primary" onClick={async () => (await copyText(`${draft.subject ? `Subject: ${draft.subject}\n\n` : ""}${draft.body}`)) && flash("draft")}>{copied === "draft" ? "Copied" : "Copy"}</button>
-                  {mailOn && <button type="button" className="dd-btn" onClick={saveToGmail} disabled={gmailSaved === "saving"}>{gmailSaved === "saving" ? "Saving…" : "Save to Gmail drafts"}</button>}
-                  <a className="dd-btn" href={`mailto:${draft.to || ""}?subject=${encodeURIComponent(draft.subject)}&body=${encodeURIComponent(draft.body)}`}>Open in email</a>
-                  <button type="button" className="dd-link" onClick={async () => { if (await postNote(`Follow-up drafted:\n${draft.subject ? `${draft.subject}\n\n` : ""}${draft.body}`)) setDraft(null); }}>Save to notes</button>
-                  <button type="button" className="dd-link" onClick={() => setDraft(null)}>Discard</button>
+          <div className="dd-top-fields">
+            {isOpen(deal) && (
+              <div className="dd-block">
+                <span className="dd-label" id="dd-ball-label">Whose move</span>
+                <div className="dd-seg" role="group" aria-labelledby="dd-ball-label">
+                  <button type="button" aria-pressed={deal.ball === "souq"} onClick={() => deal.ball !== "souq" && save({ ball: "souq" })}>We owe a reply</button>
+                  <button type="button" aria-pressed={deal.ball === "them"} onClick={() => deal.ball !== "them" && save({ ball: "them" })}>Waiting on them</button>
                 </div>
-              </>
+              </div>
             )}
-          </section>
-
-          {gmailSaved && gmailSaved !== "saving" && <p className="dd-notice" role="status">{gmailSaved}</p>}
-
-          {threads.length > 0 && (
-            <section className="dd-history">
-              <h3>Emails</h3>
-              <ul className="dd-mails dd-mails-tight">
-                {threads.map((t) => (
-                  <li key={`${t.mailbox}:${t.id}`} className="dd-mail">
-                    <div className="dd-mail-top">
-                      <strong>{t.subject || "(no subject)"}</strong>
-                      <span className="dd-mail-when dd-muted">{ago(t.last_at)}</span>
-                    </div>
-                    {t.gist ? <p className="dd-mail-snippet">{t.gist}</p> : t.snippet && <p className="dd-mail-snippet dd-muted">{t.snippet}</p>}
-                    {t.owe && <p className="dd-owe"><em className={t.owe_side === "us" ? "dd-new" : "dd-why"}>{t.owe_side === "us" ? "We owe" : "They owe"}</em> {t.owe}</p>}
-                    <p className="dd-small dd-muted">
-                      {t.last_from_me ? `${firstName(t.mailbox)} wrote last` : `${t.from_name || t.from_email} wrote last`} · {t.messages} {t.messages === 1 ? "message" : "messages"} · in {t.mailbox === me.email ? "your" : `${firstName(t.mailbox)}'s`} inbox
-                      {t.mailbox === me.email && <> · <a className="dd-link" href={gmailLink(t)} target="_blank" rel="noreferrer">Open in Gmail</a></>}
-                    </p>
-                  </li>
-                ))}
-              </ul>
-            </section>
-          )}
-
-          {capital.length > 0 && (
-            <section className="dd-history">
-              <h3>Capital requests</h3>
-              <ul className="dd-cap-unstarted">
-                {capital.map((c) => (
-                  <li key={c.id}>
-                    <span><strong>{c.title}</strong> <span className="dd-muted">{usd(capAmount(c)) || "No amount"} · {CAP_LABEL[c.status]}{c.status === "sent" && c.sent_on ? ` ${shortDate(c.sent_on)}` : ""}</span></span>
-                  </li>
-                ))}
-              </ul>
-              <p className="dd-small dd-muted">Managed on the Capital tab.</p>
-            </section>
-          )}
-
-          <section className="dd-history">
-            <h3>From calls</h3>
-            {followups.length > 0 ? (
-              <ul className="dd-followups">
-                {followups.map((f) => (
-                  <li key={f.id} className={f.done_at ? "dd-followup-done" : ""}>
-                    <label>
-                      <input type="checkbox" checked={Boolean(f.done_at)} onChange={(e) => tick(f, e.target.checked)} />
-                      <span><em className={f.side === "us" ? "dd-new" : "dd-why"}>{f.side === "us" ? "We owe" : "They owe"}</em> {f.text}</span>
-                    </label>
-                    <span className="dd-small dd-muted">{f.title || "Call"}{f.held_at ? `, ${ago(f.held_at)}` : ""}</span>
-                  </li>
-                ))}
-              </ul>
-            ) : <p className="dd-small dd-muted">{me.calls ? "Nothing promised on a call for this deal yet. New calls are read every hour." : "Paste notes from a call and Claude will pull out who promised what."}</p>}
-            <details className="dd-callnotes">
-              <summary className="dd-link">Paste call notes</summary>
-              <form onSubmit={addCall} className="dd-note">
-                <textarea className="dd-input" rows={4} placeholder={`Notes or a summary from a call with ${deal.company}`} aria-label="Call notes" value={callText} onChange={(e) => setCallText(e.target.value)} />
-                <button type="submit" className="dd-btn" disabled={callBusy || callText.trim().length < 20}>{callBusy ? "Reading…" : "Add follow-ups from these notes"}</button>
-              </form>
-            </details>
-            {callSaid && <p className="dd-notice" role="status">{callSaid}</p>}
-          </section>
-
-          <section className="dd-history">
-            <h3>Notes and history</h3>
-            <form onSubmit={addNote} className="dd-note">
-              <textarea
-                className="dd-input" rows={2} placeholder="Add a note (Cmd or Ctrl + Enter to save)" aria-label="Add a note" value={note}
-                onChange={(e) => setNote(e.target.value)}
-                onKeyDown={(e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) addNote(e); }}
-              />
-              <button type="submit" className="dd-btn" disabled={!note.trim()}>Add note</button>
-            </form>
-            <ol>
-              {events.map((ev) => (
-                <li key={ev.id} className={ev.kind === "note" ? "dd-ev dd-ev-note" : "dd-ev"}>
-                  <p>{ev.text}</p>
-                  <small className="dd-muted">{ev.who.includes("@") ? firstName(ev.who) : ev.who} · {when(ev.at)}</small>
-                </li>
-              ))}
-            </ol>
-          </section>
-
-          <details className="dd-more">
-            <summary>Company and contact details</summary>
             <div className="dd-grid">
-              <AutoText label="Company" name="company" value={deal.company} onSave={save} />
-              <AutoText label="Legal name" name="legal_name" value={deal.legal_name} onSave={save} />
-              <AutoText label="Contact" name="contact_name" value={deal.contact_name} onSave={save} />
-              <AutoText label="Contact email" name="contact_email" value={deal.contact_email} onSave={save} type="email" />
-              <Field label="Type">
-                <select className="dd-input" value={deal.kind} onChange={(e) => save({ kind: e.target.value })}>
-                  {(Object.keys(KIND_LABEL) as Kind[]).map((k) => <option key={k} value={k}>{KIND_LABEL[k]}</option>)}
+              <AutoText label="Next step" name="next_step" value={deal.next_step} onSave={save} wide placeholder="What happens next, and who does it" />
+              <Field label="Owner">
+                <select className="dd-input" value={deal.owner ?? ""} onChange={(e) => save({ owner: e.target.value || null })}>
+                  <option value="">Unassigned</option>
+                  {[...new Set([...me.team, ...(deal.owner ? [deal.owner] : [])])].map((t) => <option key={t} value={t}>{firstName(t)}</option>)}
                 </select>
               </Field>
-              <AutoText label="Drive folder link" name="drive_url" value={deal.drive_url} onSave={save} placeholder="https://drive.google.com/…" />
+              <Field
+                label={deal.stage === "passed" ? "Revisit on" : "Deadline"}
+                hint={
+                  <span className="dd-quick">
+                    {([["3 days", 3], ["1 week", 7], ["2 weeks", 14]] as const).map(([l, n]) => <button key={n} type="button" onClick={() => save({ due: inDays(n) })}>{l}</button>)}
+                    {deal.due && <button type="button" onClick={() => save({ due: null })}>Clear</button>}
+                  </span>
+                }
+              >
+                <input className="dd-input" type="date" value={deal.due ?? ""} onChange={(e) => save({ due: e.target.value || null })} />
+              </Field>
             </div>
-            <p className="dd-muted dd-small">Added {when(deal.created_at)}{deal.source !== "manual" ? ` from ${deal.source === "website" ? "a website application" : deal.source}` : ""}.</p>
-          </details>
+          </div>
+
+          <div className="dd-ptabs" role="tablist" aria-label="About this deal">
+            {([
+              ["activity", "Activity", events.filter((e) => e.kind === "note").length + followups.filter((f) => !f.done_at).length],
+              ["emails", "Emails", threads.length],
+              ["details", "Details", 0],
+            ] as const).map(([k, label, n]) => (
+              <button key={k} type="button" role="tab" aria-selected={tab === k} onClick={() => setTab(k)}>{label}{n > 0 && <span className="dd-group-n">{n}</span>}</button>
+            ))}
+          </div>
+
+          {tab === "activity" && (
+            <div className="dd-ptab" role="tabpanel">
+              {events.some((e) => e.kind === "note" && e.pinned) && (
+                <ul className="dd-comments dd-pinned">
+                  {events.filter((e) => e.kind === "note" && e.pinned).map((ev) => (
+                    <Comment key={`p${ev.id}`} ev={ev} me={me.email} team={me.team}
+                      onEdit={(t) => commentCall(String(ev.id), "PATCH", { text: t })} onDelete={() => commentCall(String(ev.id), "DELETE", {})} onPin={(pin) => commentCall(`${ev.id}/pin`, "POST", { pinned: pin })} />
+                  ))}
+                </ul>
+              )}
+
+              <Todos items={followups} me={me.email} team={me.team} dealName={deal.company}
+                onAdd={(t) => todoCall(`deals/${id}/todos`, "POST", t)} onChange={changeTodo} onDelete={(t) => todoCall(`todos/${t.id}`, "DELETE", {})} />
+              <details className="dd-callnotes">
+                <summary className="dd-link-quiet dd-small">Paste notes from a call, and Claude adds the to-dos</summary>
+                <form onSubmit={addCall} className="dd-note">
+                  <textarea className="dd-input" rows={4} placeholder={`Notes or a summary from a call with ${deal.company}`} aria-label="Call notes" value={callText} onChange={(e) => setCallText(e.target.value)} />
+                  <button type="submit" className="dd-btn" disabled={callBusy || callText.trim().length < 20}>{callBusy ? "Reading…" : "Add to-dos from these notes"}</button>
+                </form>
+              </details>
+              {callSaid && <p className="dd-notice" role="status">{callSaid}</p>}
+
+              <section className="dd-thread">
+                <header>
+                  <h3>Comments</h3>
+                  <div className="dd-seg-toggle dd-seg-sm" role="group" aria-label="Show">
+                    <button type="button" aria-pressed={show === "comments"} onClick={() => setShow("comments")}>Comments</button>
+                    <button type="button" aria-pressed={show === "all"} onClick={() => setShow("all")}>Everything</button>
+                  </div>
+                </header>
+                <CommentBox team={me.team} me={me.email} value={note} onChange={setNote} onSubmit={addNote} busy={posting}
+                  placeholder={`Write a comment about ${deal.company}`} submitLabel="Post" />
+                <ul className="dd-comments">
+                  {events.filter((ev) => !(ev.kind === "note" && ev.pinned) && (show === "all" || ev.kind === "note")).map((ev) => ev.kind === "note" ? (
+                    <Comment key={ev.id} ev={ev} me={me.email} team={me.team}
+                      onEdit={(t) => commentCall(String(ev.id), "PATCH", { text: t })} onDelete={() => commentCall(String(ev.id), "DELETE", {})} onPin={(pin) => commentCall(`${ev.id}/pin`, "POST", { pinned: pin })} />
+                  ) : (
+                    <li key={ev.id} className="dd-event">
+                      <span className="dd-event-dot" aria-hidden="true" />
+                      <span>{ev.text} <span className="dd-muted">· {ev.who.includes("@") ? firstName(ev.who) : ev.who}, {ago(ev.at)}</span></span>
+                    </li>
+                  ))}
+                </ul>
+                {show === "comments" && !events.some((e) => e.kind === "note") && <p className="dd-small dd-muted">No comments yet. Write what you learned, what you decided, or ask a teammate with @.</p>}
+                {show === "comments" && events.some((e) => e.kind !== "note") && (
+                  <button type="button" className="dd-link-quiet dd-small" onClick={() => setShow("all")}>Show {events.filter((e) => e.kind !== "note").length} changes too (stage, owner and so on)</button>
+                )}
+              </section>
+            </div>
+          )}
+
+          {tab === "emails" && (
+            <div className="dd-ptab" role="tabpanel">
+              <section className="dd-draft" ref={draftBox}>
+                <div className="dd-draft-top">
+                  <h3>Follow-up email</h3>
+                  <button type="button" className="dd-btn" onClick={writeDraft} disabled={drafting}>{drafting ? "Writing…" : draft ? "Write another" : "Draft a follow-up"}</button>
+                  {onAsk && <button type="button" className="dd-btn" onClick={() => onAsk(id)}>Ask Claude about them</button>}
+                </div>
+                {!draft && !drafting && <p className="dd-muted dd-small">Claude writes a reply from this deal's details, comments and emails. Nothing is sent: you copy it{mailOn ? ", save it to your Gmail drafts," : ""} or open it in your email.</p>}
+                {draft && (
+                  <>
+                    <input className="dd-input" aria-label="Subject" value={draft.subject} onChange={(e) => setDraft({ ...draft, subject: e.target.value })} placeholder="Subject" />
+                    <textarea className="dd-input" aria-label="Email" rows={9} value={draft.body} onChange={(e) => setDraft({ ...draft, body: e.target.value })} />
+                    <div className="dd-actions">
+                      <button type="button" className="dd-btn dd-btn-primary" onClick={async () => (await copyText(`${draft.subject ? `Subject: ${draft.subject}\n\n` : ""}${draft.body}`)) && flash("draft")}>{copied === "draft" ? "Copied" : "Copy"}</button>
+                      {mailOn && <button type="button" className="dd-btn" onClick={saveToGmail} disabled={gmailSaved === "saving"}>{gmailSaved === "saving" ? "Saving…" : "Save to Gmail drafts"}</button>}
+                      <a className="dd-btn" href={`mailto:${draft.to || ""}?subject=${encodeURIComponent(draft.subject)}&body=${encodeURIComponent(draft.body)}`}>Open in email</a>
+                      <button type="button" className="dd-link" onClick={async () => { if (await postNote(`Follow-up drafted:\n${draft.subject ? `${draft.subject}\n\n` : ""}${draft.body}`)) setDraft(null); }}>Save as a comment</button>
+                      <button type="button" className="dd-link" onClick={() => setDraft(null)}>Discard</button>
+                    </div>
+                  </>
+                )}
+              </section>
+              {gmailSaved && gmailSaved !== "saving" && <p className="dd-notice" role="status">{gmailSaved}</p>}
+              {threads.length > 0 ? (
+                <ul className="dd-mails dd-mails-tight">
+                  {threads.map((t) => (
+                    <li key={`${t.mailbox}:${t.id}`} className="dd-mail">
+                      <div className="dd-mail-top">
+                        <strong>{t.subject || "(no subject)"}</strong>
+                        <span className="dd-mail-when dd-muted">{ago(t.last_at)}</span>
+                      </div>
+                      {t.gist ? <p className="dd-mail-snippet">{t.gist}</p> : t.snippet && <p className="dd-mail-snippet dd-muted">{t.snippet}</p>}
+                      {t.owe && <p className="dd-owe"><em className={t.owe_side === "us" ? "dd-new" : "dd-why"}>{t.owe_side === "us" ? "We owe" : "They owe"}</em> {t.owe}</p>}
+                      <p className="dd-small dd-muted">
+                        {t.last_from_me ? `${firstName(t.mailbox)} wrote last` : `${t.from_name || t.from_email} wrote last`} · {t.messages} {t.messages === 1 ? "message" : "messages"} · in {t.mailbox === me.email ? "your" : `${firstName(t.mailbox)}'s`} inbox
+                        {t.mailbox === me.email && <> · <a className="dd-link" href={gmailLink(t)} target="_blank" rel="noreferrer">Open in Gmail</a></>}
+                      </p>
+                    </li>
+                  ))}
+                </ul>
+              ) : <p className="dd-small dd-muted">{mailOn ? `No emails with ${deal.company} in a connected inbox yet.` : "Connect your Gmail (Inbox tab) to see emails with them here."}</p>}
+            </div>
+          )}
+
+          {tab === "details" && (
+            <div className="dd-ptab" role="tabpanel">
+              <div className="dd-grid">
+                <AutoText label="Amount" name="amount" value={deal.amount} onSave={save} placeholder="75k, 1.2m or 80000" />
+                <AutoText label="What they want" name="ask" value={deal.ask} onSave={save} placeholder="Accelerator: Amazon launch" />
+                <AutoText label="Summary" name="summary" value={deal.summary} onSave={save} wide rows={5} placeholder="The numbers that matter, open questions, how we got here" />
+                <AutoText label="Company" name="company" value={deal.company} onSave={save} />
+                <AutoText label="Legal name" name="legal_name" value={deal.legal_name} onSave={save} />
+                <AutoText label="Contact" name="contact_name" value={deal.contact_name} onSave={save} />
+                <AutoText label="Contact email" name="contact_email" value={deal.contact_email} onSave={save} type="email" />
+                <Field label="Type">
+                  <select className="dd-input" value={deal.kind} onChange={(e) => save({ kind: e.target.value })}>
+                    {(Object.keys(KIND_LABEL) as Kind[]).map((k) => <option key={k} value={k}>{KIND_LABEL[k]}</option>)}
+                  </select>
+                </Field>
+                <AutoText label="Drive folder link" name="drive_url" value={deal.drive_url} onSave={save} placeholder="https://drive.google.com/…" />
+              </div>
+              {capital.length > 0 && (
+                <section className="dd-history">
+                  <h3>Capital requests</h3>
+                  <ul className="dd-cap-unstarted">
+                    {capital.map((c) => (
+                      <li key={c.id}><span><strong>{c.title}</strong> <span className="dd-muted">{usd(capAmount(c)) || "No amount"} · {CAP_LABEL[c.status]}{c.status === "sent" && c.sent_on ? ` ${shortDate(c.sent_on)}` : ""}</span></span></li>
+                    ))}
+                  </ul>
+                  <p className="dd-small dd-muted">Managed on the Capital tab.</p>
+                </section>
+              )}
+              <p className="dd-muted dd-small">Added {when(deal.created_at)}{deal.source !== "manual" ? ` from ${deal.source === "website" ? "a website application" : deal.source}` : ""}.</p>
+            </div>
+          )}
         </>
       )}
     </Panel>
@@ -2749,11 +3036,11 @@ function DealPanel({ id, me, ids, autoDraft, mailOn, onGo, onClose, onSaved, onA
 
 const norm = (s: string) => s.toLowerCase().replace(/\b(llc|inc|co|corp|ltd|the)\b|[^a-z0-9]/g, "");
 
-function AddDeal({ me, deals, seed, onClose, onAdded, onOpen, onAuth }: {
-  me: Me; deals: Deal[]; seed?: Seed | null; onClose: () => void; onAdded: (d: Deal) => void; onOpen: (id: string) => void; onAuth: () => void;
+function AddDeal({ me, deals, seed, start, onClose, onAdded, onOpen, onAuth }: {
+  me: Me; deals: Deal[]; seed?: Seed | null; start?: { kind?: Kind; stage?: Stage }; onClose: () => void; onAdded: (d: Deal) => void; onOpen: (id: string) => void; onAuth: () => void;
 }) {
   const [f, setF] = useState({
-    company: seed?.company || "", amount: "", ask: "", next_step: "", owner: me.email, due: "", ball: seed?.thread.last_from_me ? "them" : "souq", kind: "capital",
+    company: seed?.company || "", amount: "", ask: "", next_step: "", owner: me.email, due: "", ball: seed?.thread.last_from_me ? "them" : "souq", kind: start?.kind || "capital", stage: start?.stage || "new",
     contact_name: seed?.thread.from_name || "", contact_email: seed?.thread.from_email || "",
   });
   const [errors, setErrors] = useState<FieldErrors>({});
@@ -2814,9 +3101,14 @@ function AddDeal({ me, deals, seed, onClose, onAdded, onOpen, onAuth }: {
               <option value="them">Theirs (waiting on them)</option>
             </select>
           </Field>
-          <Field label="Type" error={errors.kind}>
+          <Field label="Type" error={errors.kind} hint={f.kind === "capital" ? <small className="dd-muted">Funding deals go on the Capital tab, not the Board.</small> : undefined}>
             <select className="dd-input" value={f.kind} onChange={set("kind")}>
               {(Object.keys(KIND_LABEL) as Kind[]).map((k) => <option key={k} value={k}>{KIND_LABEL[k]}</option>)}
+            </select>
+          </Field>
+          <Field label="Starts in" error={errors.stage}>
+            <select className="dd-input" value={f.stage} onChange={set("stage")}>
+              {STAGES.filter((st) => !isClosedStage(st)).map((st) => <option key={st} value={st}>{STAGE_LABEL[st]}</option>)}
             </select>
           </Field>
           <Field label="Contact" error={errors.contact_name}><input className="dd-input" value={f.contact_name} onChange={set("contact_name")} /></Field>

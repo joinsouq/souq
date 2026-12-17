@@ -48,6 +48,7 @@ import { listPipelineCards, askClaude, askClaudeChat, getTask, taskComments, sav
 import { mirrorToAsana, sendDocsRequest, capitalMoved, checkMail, checkCalls, callsOn, addCallNotes, filesFor, folderCandidates, suggestFor } from "../../_lib/deskwork.js";
 import { listOpenFollowups, listDealFollowups, doneFollowup } from "../../_lib/calls.js";
 import { docSlotsFor } from "../../../artifacts/souq-capital/src/intake/forms.js";
+import { TeamworkError, addComment, editComment, deleteComment, pinComment, mentionsFor, dealTodos, addTodo, updateTodo, deleteTodo, todosFor, activityCounts } from "../../_lib/teamwork.js";
 import { CapitalError, approverList, canDecide, createRequest, updateRequest, listRequests, listDealRequests, capitalTotals, requestLines, listMoneyAsks, settleMoneyAsk, clientEmails, portfolio, companyFundings, updateHealth, portfolioCsv, recordFunding, addCompany, deleteRequest, companyNames, type CapitalRequest } from "../../_lib/capital.js";
 import { filesToBlocks, loadSkill, type Block } from "../../_lib/underwrite.js";
 import { ChatError, cleanMessages, driveRef, readable, folderGuess, pickPrompt, parsePick, parseSkill, isSkill, withSkill, SKILLS, filesToOpen, clientPack, allClientsPack, chatSystem, type DocFile, type SkillName } from "../../_lib/chat.js";
@@ -139,7 +140,11 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
 
     // ---- Deals -------------------------------------------------------------
     if (head === "deals" && !id) {
-      if (method === "GET") return json(200, { deals: await listDeals(db) });
+      if (method === "GET") {
+        // Each deal with how many comments and open to-dos it has, for the Board's cards.
+        const [deals, counts] = await Promise.all([listDeals(db), activityCounts(db).catch(() => ({} as Record<string, object>))]);
+        return json(200, { deals: deals.map((d) => ({ ...d, ...(counts[d.id] || {}) })) });
+      }
       if (method === "POST") {
         const deal = await createDeal(db, cleanInput(body, team), me);
         // A funding deal is a capital request: it starts in the Capital stream, the same as one from the website.
@@ -150,17 +155,39 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
       }
     }
     if (head === "deals" && id && !tail) {
-      if (method === "GET") return json(200, { ...(await getDeal(db, id)), threads: await dealThreads(db, id, me), followups: await listDealFollowups(db, id), capital: await listDealRequests(db, id).catch(() => []) });
+      if (method === "GET") return json(200, { ...(await getDeal(db, id)), threads: await dealThreads(db, id, me), followups: await dealTodos(db, id), capital: await listDealRequests(db, id).catch(() => []) });
       if (method === "PATCH") {
         const { deal, changed } = await updateDeal(db, id, cleanInput(body, team), me);
         // Into "Documents requested": the founder is emailed their upload link, once. The desk sends it itself when it
         // can, and marks the Asana card before the card moves so the card's own trigger doesn't send a second one.
         const docs = changed.includes("stage") && deal.stage === "documents" ? await sendDocsRequest(db, deal, me) : null;
         const asana = await mirrorToAsana(db, deal, changed);
-        return json(200, { ...(await getDeal(db, id)), threads: await dealThreads(db, id, me), followups: await listDealFollowups(db, id), asana, docs });
+        return json(200, { ...(await getDeal(db, id)), threads: await dealThreads(db, id, me), followups: await dealTodos(db, id), capital: await listDealRequests(db, id).catch(() => []), asana, docs });
       }
     }
-    if (head === "deals" && id && tail === "notes" && method === "POST") return json(201, { events: await addNote(db, id, body.text, me) });
+    // ---- Comments and to-dos on a deal ----
+    //   POST   deals/:id/notes              a comment (@mentions a teammate by first name)
+    //   PATCH  deals/:id/notes/:n           change your own comment;  DELETE: delete it
+    //   POST   deals/:id/notes/:n/pin       pin or unpin (body: { pinned })
+    //   POST   deals/:id/todos              a to-do (body: { text, owner, due })
+    //   PATCH  todos/:n                     change or tick off a to-do (body: { text, owner, due, done });  DELETE: delete one you added
+    //   GET    mine                         your open to-dos and recent mentions, for Today
+    if (head === "deals" && id && tail === "notes") {
+      const n = Number(route[3]);
+      if (!route[3] && method === "POST") return json(201, { events: await addComment(db, id, body.text, me, team) });
+      if (n && !route[4] && method === "PATCH") return json(200, { events: await editComment(db, id, n, body.text, me, team) });
+      if (n && !route[4] && method === "DELETE") return json(200, { events: await deleteComment(db, id, n, me) });
+      if (n && route[4] === "pin" && method === "POST") return json(200, { events: await pinComment(db, id, n, body.pinned !== false, me) });
+    }
+    if (head === "deals" && id && tail === "todos" && method === "POST") return json(201, { followups: await addTodo(db, id, body, me, team) });
+    if (head === "todos" && id) {
+      if (method === "PATCH") return json(200, { followups: await updateTodo(db, Number(id), body, me, team) });
+      if (method === "DELETE") return json(200, { followups: await deleteTodo(db, Number(id), me) });
+    }
+    if (head === "mine" && method === "GET") {
+      const [todos, mentions] = await Promise.all([todosFor(db, me), mentionsFor(db, me)]);
+      return json(200, { todos, mentions });
+    }
 
     // ---- Capital: every request for money, from the ask to the wire ----
     if (head === "capital") {
@@ -230,7 +257,7 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
       const row = await doneFollowup(db, Number(id), me, body.done !== false);
       if (!row) return json(404, { error: "That follow-up isn't there any more." });
       if (body.done !== false) await logEvent(db, row.deal_id, me, `Done: ${row.text}`).catch(() => {});
-      return json(200, { ok: true, followups: await listDealFollowups(db, row.deal_id) });
+      return json(200, { ok: true, followups: await dealTodos(db, row.deal_id) });
     }
     // New calls from Granola, read now instead of waiting for the hourly check.
     if (head === "calls" && id === "sync" && method === "POST") {
@@ -456,7 +483,7 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
 
     return json(404, { error: "Not found." });
   } catch (e) {
-    if (e instanceof DealError || e instanceof CapitalError) return json(e.status, { error: e.message, errors: e.fields });
+    if (e instanceof DealError || e instanceof CapitalError || e instanceof TeamworkError) return json(e.status, { error: e.message, errors: e.fields });
     console.error("deal desk error", method, route.join("/"), e);
     return json(500, { error: "Something went wrong on our side. Try again." });
   }
