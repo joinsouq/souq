@@ -10,7 +10,7 @@ import { createDeal, getDeal, listDeals, updateDeal, syncCard, cleanInput, docsR
 import { noteText, callPrompt, parseCall, saveCallRead, listOpenFollowups, listDealFollowups, doneFollowup, syncCalls, CallsError } from "../functions/_lib/calls.ts";
 import { gaps, tidyPrompt, parseSuggestions } from "../functions/_lib/tidy.ts";
 import { buildBrief, readPrompt, parseReadings, saveReading } from "../functions/_lib/mail.ts";
-import { createRequest, updateRequest, listRequests, listDealRequests, capitalTotals, requestLines, approverList, canDecide, CapitalError, listMoneyAsks, settleMoneyAsk, clientEmails, dealStageFor, uploadsArrived, portfolio, companyFundings, updateHealth, portfolioCsv } from "../functions/_lib/capital.ts";
+import { createRequest, updateRequest, listRequests, listDealRequests, capitalTotals, requestLines, approverList, canDecide, CapitalError, listMoneyAsks, settleMoneyAsk, clientEmails, dealStageFor, uploadsArrived, portfolio, companyFundings, updateHealth, portfolioCsv, recordFunding, addCompany, deleteRequest, companyNames } from "../functions/_lib/capital.ts";
 
 const ME = "amna@joinsouq.com";
 const AHMAD = "ahmad@souq.capital";
@@ -532,4 +532,70 @@ test("portfolio: the export is one row per funding, and safe to open in a spread
   assert.equal(csv.trim().split("\n").filter((l) => l.startsWith('"\'=')).length, 1, "one funding, the unsent request left out");
   assert.ok(csv.includes('"\'=HYPERLINK(""x"")"'), "a formula-looking cell is defused");
   assert.ok(csv.includes(',Maintain,"Pays, on time",Spring PO,Draw,Revolver,2026-03-02,1000,900,900,No,No,"line one\nline two"'));
+});
+
+// ---- sheet-style entry ------------------------------------------------------------------------
+
+test("record a funding: one step, finds the company by name or adds it, and approvers only", async () => {
+  const db = testDb();
+  const veiled = await createDeal(db, { company: "Veiled", kind: "capital", stage: "live" }, ME);
+  const r = await recordFunding(db, { company: "veiled", amount: "500k", sent_on: "2026-09-15", structure: "revolver", agreement: true }, ME, [], "2026-12-17");
+  assert.deepEqual([r.deal_id, r.status, r.amount, r.amount_approved, r.amount_sent, r.sent_on, r.title, r.structure, r.agreement, r.ucc_filed, r.kind, r.source],
+    [veiled.id, "sent", 500000, 500000, 500000, "2026-09-15", "Revolver draw", "revolver", 1, 0, "application", "desk"], "matched ignoring case");
+  assert.equal((await recordFunding(db, { deal_id: veiled.id, amount: 1000 }, ME, [], "2026-12-17")).kind, "draw");
+  assert.ok((await getDeal(db, veiled.id)).events.some((e) => e.text === "Funding recorded: Revolver draw, $500,000 sent on 2026-09-15 (revolver)"));
+
+  const n = await recordFunding(db, { company: "  Brand New Co ", amount: 2500, title: "First PO", sector: "Food" }, ME, [], "2026-12-17");
+  const co = await getDeal(db, n.deal_id);
+  assert.deepEqual([co.deal.company, co.deal.kind, co.deal.stage, n.sent_on, n.title], ["Brand New Co", "capital", "live", "2026-12-17", "First PO"], "a new name becomes a live funding client; date defaults to today");
+  assert.equal((await companyNames(db)).filter((c) => c.company === "Brand New Co").length, 1);
+
+  await assert.rejects(recordFunding(db, { amount: "x", sent_on: "2027-01-01" }, ME, [], "2026-12-17"), (e) => Boolean(e.fields.amount && e.fields.sent_on && e.fields.company));
+  await assert.rejects(recordFunding(db, { company: "Veiled", amount: 1 }, ME, ["safeer@souq.capital"]), (e) => e.status === 403);
+});
+
+test("editing a funding already sent: amounts stay in step, the change is on the record, approvers only", async () => {
+  const db = testDb();
+  const d = await createDeal(db, { company: "Fith", kind: "capital", stage: "live" }, ME);
+  const r = await recordFunding(db, { deal_id: d.id, amount: 27270, sent_on: "2025-11-01", title: "Fith V" }, ME, [], "2026-12-17");
+  const e = await updateRequest(db, r.id, { amount_sent: "$27,270.40", sent_on: "2025-11-02", title: "Fith V (Nov)", structure: "revolver", ucc_filed: 1 }, ME, [], "2026-12-17");
+  assert.deepEqual([e.amount_sent, e.amount_approved, e.amount, e.sent_on, e.status, e.title, e.structure, e.ucc_filed], [27270, 27270, 27270, "2025-11-02", "sent", "Fith V (Nov)", "revolver", 1]);
+  const e2 = await updateRequest(db, r.id, { amount_sent: "28k" }, ME, [], "2026-12-17");
+  assert.deepEqual([e2.amount_sent, e2.amount_approved, e2.amount], [28000, 28000, 28000], "a typo fix carries asked and approved along");
+  const history = (await getDeal(db, d.id)).events.map((x) => x.text);
+  assert.ok(history.includes('Funding edited (Fith V, 2025-11-01): name "Fith V" to "Fith V (Nov)", date 2025-11-01 to 2025-11-02, made a revolver draw, UCC filed'));
+  assert.ok(history.includes("Funding edited (Fith V (Nov), 2025-11-02): amount $27,270 to $28,000"));
+  await assert.rejects(updateRequest(db, r.id, { sent_on: "2099-01-01" }, ME, [], "2026-12-17"), (x) => x.fields.sent_on === "That date hasn't happened yet.");
+  await assert.rejects(updateRequest(db, r.id, { amount_sent: 1 }, ME, ["safeer@souq.capital"]), (x) => x.status === 403);
+  assert.equal((await updateRequest(db, r.id, { agreement: 1, notes: "Signed" }, ME, ["safeer@souq.capital"])).agreement, 1, "paperwork and notes are anyone's to tick");
+});
+
+test("removing a row: what it was goes on the record first, and money sent is for approvers", async () => {
+  const db = testDb();
+  const d = await createDeal(db, { company: "Veiled", kind: "capital", stage: "live" }, ME);
+  const sent = await recordFunding(db, { deal_id: d.id, amount: 25000, sent_on: "2026-04-30" }, ME, [], "2026-12-17");
+  const ask = await createRequest(db, { deal_id: d.id, title: "Logged twice", amount: 5 }, ME);
+  await assert.rejects(deleteRequest(db, sent.id, ME, ["safeer@souq.capital"]), (e) => e.status === 403);
+  await deleteRequest(db, ask.id, ME, ["safeer@souq.capital"]);
+  await deleteRequest(db, sent.id, ME, []);
+  assert.deepEqual(await listDealRequests(db, d.id), []);
+  const history = (await getDeal(db, d.id)).events.map((x) => x.text);
+  assert.ok(history.includes("Removed capital request: Logged twice, $5 (Requested)"));
+  assert.ok(history.includes("Removed funding: Veiled, $25,000 sent 2026-04-30 (Money sent)"));
+  await assert.rejects(deleteRequest(db, sent.id, ME, []), (e) => e.status === 404);
+});
+
+test("adding a company, and renaming one", async () => {
+  const db = testDb();
+  const a = await addCompany(db, { company: "CarePlus", sector: "Medical", health: "sunset", health_note: "$8K due" }, ME);
+  assert.equal(a.existed, false);
+  assert.deepEqual((await portfolio(db)).map((c) => [c.company, c.health, c.health_note, c.sector, c.funded]), [["CarePlus", "sunset", "$8K due", "Medical", 0]]);
+  const old = await createDeal(db, { company: "Noun", kind: "capital", stage: "live" }, ME);
+  const b = await addCompany(db, { company: "NOUN" }, ME);
+  assert.deepEqual([b.deal_id, b.existed], [old.id, true], "an existing company isn't doubled");
+  await updateHealth(db, old.id, { company: "Noun Naturals" }, ME);
+  assert.equal((await getDeal(db, old.id)).deal.company, "Noun Naturals");
+  assert.ok((await getDeal(db, old.id)).events.some((e) => e.text === "Renamed from Noun to Noun Naturals"));
+  await assert.rejects(updateHealth(db, old.id, { company: " " }, ME), (e) => e.fields.company === "A company needs a name.");
+  await assert.rejects(addCompany(db, { company: "" }, ME), (e) => e.status === 400);
 });

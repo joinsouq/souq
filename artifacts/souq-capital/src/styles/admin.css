@@ -709,3 +709,39 @@ a.dd-src:hover { background: var(--dd-raise); }
   .dd-port-right { width: 100%; }
   .dd-port-flag { padding-left: 0; }
 }
+
+/* Portfolio editing, sheet style */
+.dd-port-tools { align-items: center; }
+.dd-port-actions { display: flex; flex-wrap: wrap; gap: .45rem; }
+.dd-port-caret { display: inline-block; width: .8rem; color: var(--dd-muted); font-size: 1.2rem; line-height: 1; transition: transform .15s ease; }
+.dd-port-caret-open { transform: rotate(90deg); }
+.dd-port-company { display: flex; flex-wrap: wrap; align-items: flex-end; gap: .6rem 1rem; width: 100%; }
+.dd-port-company label { display: grid; gap: .2rem; min-width: 12rem; }
+.dd-port-tablewrap { width: 100%; overflow-x: auto; }
+.dd-cell { width: 100%; min-height: 32px; padding: .25rem .5rem; border: 1px solid transparent; border-radius: 8px; background: transparent; font: inherit; font-size: 13.5px; color: inherit; }
+.dd-cell:hover:not(:disabled) { border-color: var(--dd-line); }
+.dd-cell:focus { border-color: var(--souq-coral); background: var(--dd-panel); outline: none; box-shadow: 0 0 0 3px color-mix(in oklab, var(--souq-coral) 20%, transparent); }
+.dd-cell:disabled { opacity: 1; cursor: not-allowed; }
+select.dd-cell { padding-right: 1.4rem; cursor: pointer; }
+.dd-cell-num { text-align: right; font-variant-numeric: tabular-nums; min-width: 8rem; }
+.dd-cell-date { min-width: 9.5rem; }
+.dd-cell-notes { min-width: 14rem; }
+.dd-cell-saving { border-color: var(--dd-line); }
+.dd-cell-saved { border-color: color-mix(in oklab, var(--dd-ok) 70%, transparent); transition: border-color .4s ease; }
+.dd-cell-error { border-color: var(--dd-late); }
+.dd-port-table td { padding: .2rem .35rem; vertical-align: middle; }
+.dd-port-table th { padding: .35rem .5rem; }
+.dd-port-table .dd-center { text-align: center; }
+.dd-tick { width: 17px; height: 17px; accent-color: var(--souq-coral); cursor: pointer; }
+.dd-x { width: 28px; height: 28px; border: 0; border-radius: 8px; background: none; color: var(--dd-muted); font-size: 13px; cursor: pointer; }
+.dd-x:hover:not(:disabled) { background: color-mix(in oklab, var(--dd-late) 14%, transparent); color: var(--dd-late); }
+.dd-x:disabled { opacity: .35; cursor: not-allowed; }
+.dd-row-err td { background: color-mix(in oklab, var(--dd-late) 7%, transparent); }
+.dd-row-errmsg td { padding: .1rem .6rem .5rem; border-top: 0; color: var(--dd-late); font-size: 12.5px; }
+.dd-port-addrow { display: flex; flex-wrap: wrap; gap: .4rem 1.2rem; }
+.dd-port-ticks { display: flex; flex-wrap: wrap; gap: .5rem 1.4rem; }
+.dd-port-row, .dd-port-list, .dd-port { min-width: 0; }
+.dd-port-sub { justify-items: stretch; min-width: 0; }
+.dd-port-tablewrap { max-width: 100%; min-width: 0; -webkit-overflow-scrolling: touch; }
+.dd-port-addrow, .dd-port-company { justify-self: start; }
+.dd-port-tablewrap { position: relative; }

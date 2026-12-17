@@ -6,7 +6,7 @@
 // click flips whose move it is; opening a deal shows everything about it and
 // saves as you go (no Save button).
 
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import SouqLogo from "@/components/SouqLogo";
 import "@/styles/admin.css";
 
@@ -904,7 +904,7 @@ function Capital({ me, deals, onOpenDeal, onAsk, onAuth }: { me: Me; deals: Deal
         </div>
       )}
 
-      {mode === "portfolio" && <Portfolio onDeal={onOpenDeal} onFail={fail} />}
+      {mode === "portfolio" && <Portfolio canDecide={data.can_decide} onDeal={onOpenDeal} onFail={fail} />}
 
       {mode === "clients" && <CapitalClients requests={data.requests} asks={asks} onOpen={setOpenId} onDeal={onOpenDeal} />}
 
@@ -1175,6 +1175,7 @@ type PortfolioCompany = {
   access: Record<AccessKey, Access>; funded: number; fundings: number; revolver: number; one_time: number;
   first_on: string | null; last_on: string | null; open: number; missing_paperwork: number;
 };
+type CompanyName = { id: string; company: string; kind: string; stage: string };
 const HEALTH_LABEL: Record<Health, string> = { maintain: "Maintain", monitor: "Monitor closely", at_risk: "At risk", sunset: "Sunset", tbd: "To decide" };
 /** "Sep 15, 2025": portfolio dates span years, so they always carry one. */
 const dayYear = (iso: string) => new Date(`${iso.slice(0, 10)}T12:00:00Z`).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" });
@@ -1184,14 +1185,20 @@ const ACCESS_KEYS: { k: AccessKey; label: string }[] = [
 ];
 const ACCESS_NEXT: Record<string, Access> = { null: "yes", yes: "no", no: "na", na: null };
 const ACCESS_SAY: Record<string, string> = { yes: "yes", no: "no", na: "not needed", null: "not set" };
+const SECTORS = ["Apparel", "B2B", "Construction", "Consumer Goods", "Food", "Medical", "Supplements"];
 
-function Portfolio({ onDeal, onFail }: { onDeal: (id: string) => void; onFail: (e: unknown) => void }) {
+function Portfolio({ canDecide, onDeal, onFail }: { canDecide: boolean; onDeal: (id: string) => void; onFail: (e: unknown) => void }) {
   const [list, setList] = useState<PortfolioCompany[] | null>(null);
   const [filter, setFilter] = useState<Health | "all" | "none">("all");
   const [open, setOpen] = useState<string | null>(null);
   const [q, setQ] = useState("");
-  const load = useCallback(async () => { try { setList((await api<{ companies: PortfolioCompany[] }>("capital/portfolio")).companies); } catch (e) { onFail(e); } }, [onFail]);
+  const [adding, setAdding] = useState<null | { company?: string; structure?: "one_time" | "revolver" }>(null);
+  const [addingCo, setAddingCo] = useState(false);
+  const [toast, setToast] = useState("");
+  const [rev, setRev] = useState(0);
+  const load = useCallback(async () => { try { setList((await api<{ companies: PortfolioCompany[] }>("capital/portfolio")).companies); setRev((n) => n + 1); } catch (e) { onFail(e); } }, [onFail]);
   useEffect(() => { load(); }, [load]);
+  useEffect(() => { if (!toast) return; const t = setTimeout(() => setToast(""), 4000); return () => clearTimeout(t); }, [toast]);
   if (!list) return <p className="dd-muted dd-empty">Loading…</p>;
 
   const total = list.reduce((n, c) => n + c.funded, 0);
@@ -1218,34 +1225,38 @@ function Portfolio({ onDeal, onFail }: { onDeal: (id: string) => void; onFail: (
       </div>
 
       <div className="dd-port-tools">
-        <div className="dd-port-chips" role="group" aria-label="Filter by health">
-          {(["all", ...HEALTH_ORDER, "none"] as const).map((h) => {
-            const n = h === "all" ? list.length : h === "none" ? list.filter((c) => !c.health).length : count(h);
-            if (h !== "all" && !n) return null;
-            return <button key={h} type="button" aria-pressed={filter === h} onClick={() => setFilter(h)}>{h === "all" ? "All" : h === "none" ? "Not set" : HEALTH_LABEL[h]} <span>{n}</span></button>;
-          })}
+        <div className="dd-port-actions">
+          <button type="button" className="dd-btn dd-btn-primary" onClick={() => setAdding({})} disabled={!canDecide} title={canDecide ? undefined : "Recording money sent is for the capital approvers"}>+ Record a funding</button>
+          <button type="button" className="dd-btn" onClick={() => setAddingCo(true)}>+ Add company</button>
+          <a className="dd-btn" href="/api/admin/capital/export" download>Export to spreadsheet</a>
         </div>
-        <div className="dd-port-right">
-          <input className="dd-input dd-port-search" type="search" placeholder="Search companies" value={q} onChange={(e) => setQ(e.target.value)} />
-          <a className="dd-btn dd-btn-sm" href="/api/admin/capital/export" download>Export to spreadsheet</a>
-        </div>
+        <input className="dd-input dd-port-search" type="search" placeholder="Search companies" value={q} onChange={(e) => setQ(e.target.value)} />
       </div>
+      <div className="dd-port-chips" role="group" aria-label="Filter by health">
+        {(["all", ...HEALTH_ORDER, "none"] as const).map((h) => {
+          const n = h === "all" ? list.length : h === "none" ? list.filter((c) => !c.health).length : count(h);
+          if (h !== "all" && !n) return null;
+          return <button key={h} type="button" aria-pressed={filter === h} onClick={() => setFilter(h)}>{h === "all" ? "All" : h === "none" ? "Not set" : HEALTH_LABEL[h]} <span>{n}</span></button>;
+        })}
+      </div>
+      {toast && <p className="dd-cap-said dd-small" role="status">{toast}</p>}
 
       <div className="dd-port-list">
         {shown.map((c) => (
           <article key={c.deal_id} className={`dd-port-row${open === c.deal_id ? " dd-port-open" : ""}`}>
             <div className="dd-port-main">
               <button type="button" className="dd-port-name" onClick={() => setOpen(open === c.deal_id ? null : c.deal_id)} aria-expanded={open === c.deal_id}>
+                <span className={`dd-port-caret${open === c.deal_id ? " dd-port-caret-open" : ""}`} aria-hidden="true">›</span>
                 <Mono name={c.company} />
-                <span><strong>{c.company}</strong><span className="dd-small dd-muted">{[c.sector, c.fundings ? `${c.fundings} funding${c.fundings === 1 ? "" : "s"}` : null, c.last_on ? `last ${dayYear(c.last_on)}` : null].filter(Boolean).join(" · ")}</span></span>
+                <span><strong>{c.company}</strong><span className="dd-small dd-muted">{[c.sector, c.fundings ? `${c.fundings} funding${c.fundings === 1 ? "" : "s"}` : "No fundings yet", c.last_on ? `last ${dayYear(c.last_on)}` : null].filter(Boolean).join(" · ")}</span></span>
               </button>
-              <div className="dd-port-money"><strong>{usd(c.funded)}</strong>{c.revolver > 0 && <span className="dd-small dd-muted">{c.revolver === c.funded ? "revolver" : `${usd(c.revolver)} revolver`}</span>}</div>
+              <div className="dd-port-money"><strong>{usd(c.funded) || "$0"}</strong>{c.revolver > 0 && <span className="dd-small dd-muted">{c.revolver === c.funded ? "revolver" : `${usd(c.revolver)} revolver`}</span>}</div>
               <div className="dd-port-health">
                 <select className={`dd-health dd-health-${c.health || "none"}`} value={c.health || ""} onChange={(e) => save(c, { health: e.target.value || null })} aria-label={`Health of ${c.company}`}>
                   <option value="">Not set</option>
                   {HEALTH_ORDER.map((h) => <option key={h} value={h}>{HEALTH_LABEL[h]}</option>)}
                 </select>
-                <NoteEdit value={c.health_note} onSave={(v) => save(c, { health_note: v })} label={`Note on ${c.company}`} />
+                <CellText value={c.health_note} placeholder="Add a note" label={`Note on ${c.company}`} onSave={(v) => save(c, { health_note: v })} />
               </div>
               <div className="dd-port-access" aria-label="Access">
                 {ACCESS_KEYS.map(({ k, label }) => {
@@ -1258,52 +1269,208 @@ function Portfolio({ onDeal, onFail }: { onDeal: (id: string) => void; onFail: (
                 })}
               </div>
             </div>
-            {c.missing_paperwork > 0 && <p className="dd-small dd-muted dd-port-flag">Paperwork: {c.missing_paperwork} of {c.fundings} funding{c.fundings === 1 ? "" : "s"} not marked as signed and UCC filed</p>}
-            {open === c.deal_id && <Fundings company={c} onDeal={() => onDeal(c.deal_id)} onFail={onFail} onChanged={load} />}
+            {c.missing_paperwork > 0 && open !== c.deal_id && <p className="dd-small dd-muted dd-port-flag">Paperwork: {c.missing_paperwork} of {c.fundings} funding{c.fundings === 1 ? "" : "s"} not marked as signed and UCC filed</p>}
+            {open === c.deal_id && (
+              <Fundings key={`${c.deal_id}-${rev}`} company={c} canDecide={canDecide} onDeal={() => onDeal(c.deal_id)} onFail={onFail} onChanged={load}
+                onAdd={(structure) => setAdding({ company: c.company, structure })} onSaveCompany={(patch) => save(c, patch)} onSaid={setToast} />
+            )}
           </article>
         ))}
         {shown.length === 0 && <p className="dd-muted dd-empty">No companies match.</p>}
       </div>
+      <p className="dd-small dd-muted">Click a company to see and edit its fundings. Changes save as you go, and every change is kept in the company's history.</p>
+
+      {adding && (
+        <FundingForm seed={adding} onClose={() => setAdding(null)} onFail={onFail}
+          onSaved={(r, again) => { setToast(`Saved: ${r.company} · ${usd(r.amount)} on ${dayYear(r.sent_on)}`); load(); if (!again) setAdding(null); }} />
+      )}
+      {addingCo && <CompanyForm onClose={() => setAddingCo(false)} onFail={onFail} onSaved={(name, existed) => { setAddingCo(false); setToast(existed ? `${name} was already on the desk: it's in the portfolio now.` : `${name} added.`); load(); }} />}
     </div>
   );
 }
 
-/** A note that saves when you leave the box. */
-function NoteEdit({ value, onSave, label }: { value: string | null; onSave: (v: string) => void; label: string }) {
+/** A text cell like the sheet's: edit, then Enter or click away to save, Escape to undo. */
+function CellText({ value, onSave, label, placeholder, className, inputMode, disabled, title }: {
+  value: string | null; onSave: (v: string) => Promise<unknown> | void; label: string; placeholder?: string; className?: string;
+  inputMode?: "decimal"; disabled?: boolean; title?: string;
+}) {
   const [v, setV] = useState(value || "");
+  const [state, setState] = useState<"" | "saving" | "saved" | "error">("");
   useEffect(() => setV(value || ""), [value]);
-  return <input className="dd-input dd-port-note" value={v} placeholder="Add a note" aria-label={label} onChange={(e) => setV(e.target.value)} onBlur={() => v !== (value || "") && onSave(v)} onKeyDown={(e) => e.key === "Enter" && (e.target as HTMLInputElement).blur()} />;
+  async function commit() {
+    if (v === (value || "")) return;
+    setState("saving");
+    try { await onSave(v); setState("saved"); setTimeout(() => setState(""), 1500); } catch { setState("error"); setV(value || ""); }
+  }
+  return (
+    <input className={`dd-input dd-cell ${className || ""} ${state ? `dd-cell-${state}` : ""}`} value={v} placeholder={placeholder} aria-label={label}
+      inputMode={inputMode} disabled={disabled} title={title} onChange={(e) => setV(e.target.value)} onBlur={commit}
+      onKeyDown={(e) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); if (e.key === "Escape") { setV(value || ""); (e.target as HTMLInputElement).blur(); } }} />
+  );
 }
 
-function Fundings({ company, onDeal, onFail, onChanged }: { company: PortfolioCompany; onDeal: () => void; onFail: (e: unknown) => void; onChanged: () => void }) {
+function Fundings({ company, canDecide, onDeal, onFail, onChanged, onAdd, onSaveCompany, onSaid }: {
+  company: PortfolioCompany; canDecide: boolean; onDeal: () => void; onFail: (e: unknown) => void; onChanged: () => void;
+  onAdd: (structure?: "one_time" | "revolver") => void; onSaveCompany: (patch: Record<string, unknown>) => void; onSaid: (s: string) => void;
+}) {
   const [rows, setRows] = useState<CapRequest[] | null>(null);
+  const [errs, setErrs] = useState<Record<string, string>>({});
   const load = useCallback(() => api<{ fundings: CapRequest[] }>(`capital/portfolio/${company.deal_id}`).then((x) => setRows(x.fundings)).catch(onFail), [company.deal_id, onFail]);
   useEffect(() => { load(); }, [load]);
-  async function flag(r: CapRequest, k: "agreement" | "ucc_filed") {
-    setRows((l) => l && l.map((x) => (x.id === r.id ? { ...x, [k]: x[k] ? 0 : 1 } : x)));
-    try { await api(`capital/${r.id}`, "PATCH", { [k]: r[k] ? 0 : 1 }); onChanged(); } catch (e) { onFail(e); load(); }
+  const locked = canDecide ? undefined : "Changing an amount or date sent is for the capital approvers";
+
+  async function patch(r: CapRequest, p: Record<string, unknown>, instant = false) {
+    setErrs((e) => ({ ...e, [r.id]: "" }));
+    // Ticks and the type show at once, like a sheet; if the save fails they go back.
+    if (instant) setRows((l) => l && l.map((x) => (x.id === r.id ? ({ ...x, ...p } as CapRequest) : x)));
+    try {
+      const out = await api<{ request: CapRequest }>(`capital/${r.id}`, "PATCH", p);
+      setRows((l) => l && l.map((x) => (x.id === r.id ? out.request : x)));
+      onChanged();
+    } catch (e) {
+      const err = e as ApiError;
+      setErrs((x) => ({ ...x, [r.id]: Object.values(err.data?.errors || {})[0] as string || err.data?.error || "That didn't save." }));
+      if (instant) setRows((l) => l && l.map((x) => (x.id === r.id ? r : x)));
+      if (err.status !== 400) onFail(e);
+      throw e;
+    }
   }
-  if (!rows) return <p className="dd-small dd-muted dd-port-sub">Loading…</p>;
+  async function remove(r: CapRequest) {
+    if (!window.confirm(`Remove "${r.title}", ${usd(r.amount_sent)} sent ${r.sent_on ? dayYear(r.sent_on) : ""}?\n\nIt's written to ${company.company}'s history first, so there's a record of what it was.`)) return;
+    try { await api(`capital/${r.id}`, "DELETE", {}); setRows((l) => l && l.filter((x) => x.id !== r.id)); onSaid(`Removed ${r.title}, ${usd(r.amount_sent)}.`); onChanged(); } catch (e) { onFail(e); }
+  }
+
   return (
     <div className="dd-port-sub">
-      <table className="dd-port-table">
-        <thead><tr><th>Sent</th><th>Funding</th><th className="dd-num">Amount</th><th>Type</th><th>Agreement</th><th>UCC</th><th>Notes</th></tr></thead>
-        <tbody>
-          {rows.map((r) => (
-            <tr key={r.id}>
-              <td>{r.sent_on ? dayYear(r.sent_on) : ""}</td>
-              <td>{r.title}</td>
-              <td className="dd-num">{usd(r.amount_sent)}</td>
-              <td>{r.structure === "revolver" ? "Revolver" : "One-time"}</td>
-              <td><label className="dd-check"><input type="checkbox" checked={!!r.agreement} onChange={() => flag(r, "agreement")} /><span className="dd-sr">Signed agreement on file</span></label></td>
-              <td><label className="dd-check"><input type="checkbox" checked={!!r.ucc_filed} onChange={() => flag(r, "ucc_filed")} /><span className="dd-sr">UCC filed</span></label></td>
-              <td className="dd-small dd-muted dd-port-notes">{(r.notes || "").split("\n").filter((l) => !l.startsWith("Imported from")).join(" · ")}</td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-      <button type="button" className="dd-link dd-small" onClick={onDeal}>Open {company.company} on the desk</button>
+      <div className="dd-port-company">
+        <label><span className="dd-cap-label">Company name</span><CellText value={company.company} label="Company name" onSave={(v) => onSaveCompany({ company: v })} /></label>
+        <label><span className="dd-cap-label">Sector</span>
+          <select className="dd-input dd-cell" value={company.sector || ""} onChange={(e) => onSaveCompany({ sector: e.target.value })}>
+            <option value="">Not set</option>
+            {[...new Set([...SECTORS, ...(company.sector ? [company.sector] : [])])].sort().map((s) => <option key={s} value={s}>{s}</option>)}
+          </select>
+        </label>
+        <button type="button" className="dd-link dd-small" onClick={onDeal}>Open the full deal</button>
+      </div>
+
+      {!rows ? <p className="dd-small dd-muted">Loading…</p> : (
+        <div className="dd-port-tablewrap">
+          <table className="dd-port-table">
+            <thead><tr><th>Date sent</th><th>Funding</th><th className="dd-num">Amount</th><th>Type</th><th title="Signed agreement on file">Agreement</th><th title="UCC filing done">UCC</th><th>Notes</th><th><span className="dd-sr">Remove</span></th></tr></thead>
+            <tbody>
+              {rows.map((r) => (
+                <Fragment key={r.id}>
+                  <tr className={errs[r.id] ? "dd-row-err" : undefined}>
+                    <td><input className="dd-input dd-cell dd-cell-date" type="date" max={today()} value={r.sent_on || ""} disabled={!canDecide} title={locked} aria-label="Date sent"
+                      onChange={(e) => e.target.value && e.target.value !== r.sent_on && patch(r, { sent_on: e.target.value }).catch(() => {})} /></td>
+                    <td><CellText value={r.title} label="Funding name" onSave={(v) => patch(r, { title: v })} /></td>
+                    <td className="dd-num"><CellText className="dd-cell-num" value={r.amount_sent == null ? "" : `$${r.amount_sent.toLocaleString("en-US")}`} label="Amount sent" inputMode="decimal" disabled={!canDecide} title={locked}
+                      onSave={(v) => patch(r, { amount_sent: v })} /></td>
+                    <td><select className="dd-input dd-cell" value={r.structure || "one_time"} aria-label="Type" onChange={(e) => patch(r, { structure: e.target.value }, true).catch(() => {})}>
+                      <option value="one_time">One-time</option><option value="revolver">Revolver</option></select></td>
+                    <td className="dd-center"><input type="checkbox" className="dd-tick" checked={!!r.agreement} aria-label="Signed agreement on file" onChange={() => patch(r, { agreement: r.agreement ? 0 : 1 }, true).catch(() => {})} /></td>
+                    <td className="dd-center"><input type="checkbox" className="dd-tick" checked={!!r.ucc_filed} aria-label="UCC filed" onChange={() => patch(r, { ucc_filed: r.ucc_filed ? 0 : 1 }, true).catch(() => {})} /></td>
+                    <td><CellText className="dd-cell-notes" value={(r.notes || "").split("\n").filter((l) => !l.startsWith("Imported from")).join(" · ")} placeholder="Add a note" label="Notes"
+                      onSave={(v) => patch(r, { notes: [v, ...(r.notes || "").split("\n").filter((l) => l.startsWith("Imported from"))].filter(Boolean).join("\n") })} /></td>
+                    <td><button type="button" className="dd-x" aria-label={`Remove ${r.title}`} title={canDecide ? "Remove this funding" : "Removing a funding is for the capital approvers"} disabled={!canDecide} onClick={() => remove(r)}>✕</button></td>
+                  </tr>
+                  {errs[r.id] && <tr className="dd-row-errmsg"><td colSpan={8} role="alert">{errs[r.id]}</td></tr>}
+                </Fragment>
+              ))}
+              {rows.length === 0 && <tr><td colSpan={8} className="dd-muted dd-small">No fundings recorded for {company.company} yet.</td></tr>}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {canDecide && (
+        <div className="dd-port-addrow">
+          <button type="button" className="dd-link" onClick={() => onAdd("one_time")}>+ Add a funding for {company.company}</button>
+          <button type="button" className="dd-link" onClick={() => onAdd("revolver")}>+ Add a revolver draw</button>
+        </div>
+      )}
     </div>
+  );
+}
+
+/** Record money that already went out, in one step, the way you'd type a row into the sheet. */
+function FundingForm({ seed, onClose, onSaved, onFail }: {
+  seed: { company?: string; structure?: "one_time" | "revolver" }; onClose: () => void; onFail: (e: unknown) => void;
+  onSaved: (r: { company: string; amount: number; sent_on: string }, again: boolean) => void;
+}) {
+  const blank = { company: seed.company || "", sent_on: today(), amount: "", structure: seed.structure || "one_time", title: "", agreement: false, ucc_filed: false, notes: "" };
+  const [f, setF] = useState(blank);
+  const [names, setNames] = useState<CompanyName[]>([]);
+  const [errors, setErrors] = useState<FieldErrors>({});
+  const [busy, setBusy] = useState(false);
+  const [count, setCount] = useState(0);
+  const amountRef = useRef<HTMLInputElement>(null);
+  useEffect(() => { api<{ companies: CompanyName[] }>("capital/companies").then((x) => setNames(x.companies)).catch(() => {}); }, []);
+  const known = names.find((n) => n.company.toLowerCase() === f.company.trim().toLowerCase());
+  const set = (k: keyof typeof f) => (e: { target: { value: string } }) => setF({ ...f, [k]: e.target.value });
+
+  async function submit(again: boolean) {
+    setBusy(true); setErrors({});
+    try {
+      const out = await api<{ request: CapRequest }>("capital/funding", "POST", { ...f, deal_id: known?.id });
+      onSaved({ company: known?.company || f.company.trim(), amount: out.request.amount_sent ?? 0, sent_on: out.request.sent_on || f.sent_on }, again);
+      if (again) { setCount((n) => n + 1); setF({ ...blank, company: f.company, structure: f.structure, sent_on: f.sent_on }); setTimeout(() => amountRef.current?.focus(), 0); }
+    } catch (e) { const err = e as ApiError; if (err.data?.errors) setErrors(err.data.errors); else onFail(e); }
+    setBusy(false);
+  }
+  return (
+    <Panel title="Record a funding" onClose={onClose}>
+      <form className="dd-form" onSubmit={(e) => { e.preventDefault(); submit(false); }}>
+        <p className="dd-small dd-muted dd-wide">For money that already went out. It goes straight into the portfolio{count ? ` (${count} saved so far)` : ""}. For a new ask that still needs a decision, use New request on the Pipeline.</p>
+        <Field label="Company" error={errors.company} wide hint={f.company.trim() && !known ? <small className="dd-muted">New company: it'll be added to the portfolio.</small> : undefined}>
+          <input className="dd-input" list="dd-company-names" value={f.company} onChange={set("company")} placeholder="Start typing, like Veiled" autoFocus={!seed.company} autoComplete="off" />
+          <datalist id="dd-company-names">{names.map((n) => <option key={n.id} value={n.company} />)}</datalist>
+        </Field>
+        <Field label="Date sent" error={errors.sent_on}><input className="dd-input" type="date" max={today()} value={f.sent_on} onChange={set("sent_on")} /></Field>
+        <Field label="Amount" error={errors.amount}><input ref={amountRef} className="dd-input" inputMode="decimal" value={f.amount} onChange={set("amount")} placeholder="500,000 or 500k" autoFocus={Boolean(seed.company)} /></Field>
+        <Field label="Type" wide>
+          <div className="dd-seg-toggle" role="group" aria-label="Type">
+            <button type="button" aria-pressed={f.structure === "one_time"} onClick={() => setF({ ...f, structure: "one_time" })}>One-time</button>
+            <button type="button" aria-pressed={f.structure === "revolver"} onClick={() => setF({ ...f, structure: "revolver" })}>Revolver draw</button>
+          </div>
+        </Field>
+        <Field label="Name (optional)" wide><input className="dd-input" value={f.title} onChange={set("title")} placeholder={f.structure === "revolver" ? "Revolver draw" : f.company ? `${f.company.trim()} II, or what it paid for` : "What it paid for"} /></Field>
+        <div className="dd-wide dd-port-ticks">
+          <label className="dd-check"><input type="checkbox" checked={f.agreement} onChange={(e) => setF({ ...f, agreement: e.target.checked })} /> Signed agreement on file</label>
+          <label className="dd-check"><input type="checkbox" checked={f.ucc_filed} onChange={(e) => setF({ ...f, ucc_filed: e.target.checked })} /> UCC filed</label>
+        </div>
+        <Field label="Notes" wide><textarea className="dd-input" rows={2} value={f.notes} onChange={set("notes")} placeholder="Optional, like Still owes $5K" /></Field>
+        <div className="dd-actions dd-wide">
+          <button type="submit" className="dd-btn dd-btn-primary" disabled={busy}>{busy ? "Saving…" : "Save"}</button>
+          <button type="button" className="dd-btn" disabled={busy} onClick={() => submit(true)}>Save and add another</button>
+          <button type="button" className="dd-link" onClick={onClose}>{count ? "Done" : "Cancel"}</button>
+        </div>
+      </form>
+    </Panel>
+  );
+}
+
+function CompanyForm({ onClose, onSaved, onFail }: { onClose: () => void; onSaved: (name: string, existed: boolean) => void; onFail: (e: unknown) => void }) {
+  const [f, setF] = useState({ company: "", sector: "", health: "maintain", health_note: "" });
+  const [errors, setErrors] = useState<FieldErrors>({});
+  const [busy, setBusy] = useState(false);
+  const set = (k: keyof typeof f) => (e: { target: { value: string } }) => setF({ ...f, [k]: e.target.value });
+  async function submit(e: FormEvent) {
+    e.preventDefault(); setBusy(true); setErrors({});
+    try { const out = await api<{ existed: boolean }>("capital/company", "POST", f); onSaved(f.company.trim(), out.existed); }
+    catch (x) { const err = x as ApiError; if (err.data?.errors) setErrors(err.data.errors); else onFail(x); }
+    setBusy(false);
+  }
+  return (
+    <Panel title="Add a company" onClose={onClose}>
+      <form className="dd-form" onSubmit={submit}>
+        <p className="dd-small dd-muted dd-wide">A funded company to track, even before its first funding is recorded here.</p>
+        <Field label="Company" error={errors.company} wide><input className="dd-input" value={f.company} onChange={set("company")} autoFocus /></Field>
+        <Field label="Sector"><select className="dd-input" value={f.sector} onChange={set("sector")}><option value="">Not set</option>{SECTORS.map((s) => <option key={s}>{s}</option>)}</select></Field>
+        <Field label="Health"><select className="dd-input" value={f.health} onChange={set("health")}>{HEALTH_ORDER.map((h) => <option key={h} value={h}>{HEALTH_LABEL[h]}</option>)}</select></Field>
+        <Field label="Note" wide><input className="dd-input" value={f.health_note} onChange={set("health_note")} placeholder="Optional, like $8K due" /></Field>
+        <div className="dd-actions dd-wide"><button type="submit" className="dd-btn dd-btn-primary" disabled={busy}>{busy ? "Saving…" : "Add company"}</button><button type="button" className="dd-link" onClick={onClose}>Cancel</button></div>
+      </form>
+    </Panel>
   );
 }
 

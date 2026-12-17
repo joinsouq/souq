@@ -155,6 +155,12 @@ export async function updateRequest(db: Db, id: string, patch: RequestPatch, who
       else if (day > today) errors.sent_on = "That date hasn't happened yet.";
       else next.sent_on = day;
       if (before.status !== "sent") { next.sent_by = who; said.push(`Capital request marked as money sent: ${next.title} (${usd(next.amount_sent ?? null)} on ${next.sent_on})`); }
+      else if (next.amount_sent !== before.amount_sent && before.amount_sent != null) {
+        // Fixing the amount on a funding already sent (a typo, like a cell in the sheet): what was asked and
+        // approved follow it when they matched the old amount, so the three don't drift apart.
+        if (before.amount_approved === before.amount_sent) next.amount_approved = next.amount_sent;
+        if (before.amount === before.amount_sent) next.amount = next.amount_sent;
+      }
     } else {
       // Back to Requested, Docs requested or Due diligence: any decision is taken off.
       next.amount_approved = null; next.decided_at = null; next.decided_by = null; next.decline_reason = null; next.amount_sent = null; next.sent_on = null; next.sent_by = null;
@@ -162,6 +168,18 @@ export async function updateRequest(db: Db, id: string, patch: RequestPatch, who
     }
   }
   if (Object.keys(errors).length) throw new CapitalError(400, "Check the highlighted fields.", errors);
+
+  // Edits to a funding already sent are on the record field by field, like a change history in the sheet.
+  if (before.status === "sent" && next.status === "sent") {
+    const was: string[] = [];
+    if (next.title !== before.title) was.push(`name "${before.title}" to "${next.title}"`);
+    if (next.amount_sent !== before.amount_sent) was.push(`amount ${usd(before.amount_sent)} to ${usd(next.amount_sent)}`);
+    if (next.sent_on !== before.sent_on) was.push(`date ${before.sent_on} to ${next.sent_on}`);
+    if (next.structure !== before.structure) was.push(next.structure === "revolver" ? "made a revolver draw" : "made one-time");
+    if (next.agreement !== before.agreement) was.push(next.agreement ? "agreement on file" : "agreement unmarked");
+    if (next.ucc_filed !== before.ucc_filed) was.push(next.ucc_filed ? "UCC filed" : "UCC unmarked");
+    if (was.length) said.push(`Funding edited (${before.title}, ${before.sent_on}): ${was.join(", ")}`);
+  }
 
   next.updated_at = nowIso();
   const cols = Object.keys(next).filter((k) => k !== "id");
@@ -309,11 +327,11 @@ export async function portfolio(db: Db): Promise<PortfolioCompany[]> {
 export const companyFundings = async (db: Db, dealId: string) =>
   (await db.prepare("SELECT * FROM capital_requests WHERE deal_id = ? AND status = 'sent' ORDER BY sent_on DESC, requested_at DESC LIMIT 500").bind(dealId).all<CapitalRequest>()).results;
 
-export type HealthPatch = { sector?: unknown; health?: unknown; health_note?: unknown } & Partial<Record<AccessKey, unknown>>;
+export type HealthPatch = { company?: unknown; sector?: unknown; health?: unknown; health_note?: unknown } & Partial<Record<AccessKey, unknown>>;
 
 /** Change a company's health, note, sector or access checklist. Every change is written to its history. */
 export async function updateHealth(db: Db, dealId: string, patch: HealthPatch, who: string) {
-  const before = await db.prepare("SELECT id, sector, health, health_note, access_shopify, access_qb, access_bank, access_accountant FROM deals WHERE id = ?").bind(dealId).first<Record<string, string | null>>();
+  const before = await db.prepare("SELECT id, company, sector, health, health_note, access_shopify, access_qb, access_bank, access_accountant FROM deals WHERE id = ?").bind(dealId).first<Record<string, string | null>>();
   if (!before) throw new CapitalError(404, "That company isn't on the desk any more.");
   const next: Record<string, string | null> = {};
   const errors: Record<string, string> = {};
@@ -323,6 +341,7 @@ export async function updateHealth(db: Db, dealId: string, patch: HealthPatch, w
     else next.health = v || null;
   }
   if ("health_note" in patch) next.health_note = text(patch.health_note).slice(0, 500) || null;
+  if ("company" in patch) { const v = text(patch.company).slice(0, 200); v ? (next.company = v) : (errors.company = "A company needs a name."); }
   if ("sector" in patch) next.sector = text(patch.sector).slice(0, 60) || null;
   for (const k of ACCESS) {
     if (!(k in patch)) continue;
@@ -337,6 +356,7 @@ export async function updateHealth(db: Db, dealId: string, patch: HealthPatch, w
     k === "health" ? `Health: ${v ? HEALTH_LABEL[v as Health] : "not set"}` :
     k === "health_note" ? `Health note: ${v || "cleared"}` :
     k === "sector" ? `Sector: ${v || "cleared"}` :
+    k === "company" ? `Renamed from ${before.company} to ${v}` :
     `${ACCESS_LABEL[k as AccessKey]} access: ${v === "yes" ? "yes" : v === "no" ? "no" : v === "na" ? "not needed" : "not set"}`;
   await db.prepare(`UPDATE deals SET ${changed.map((k) => `${k} = ?`).join(", ")}, updated_at = ? WHERE id = ?`).bind(...changed.map((k) => next[k]), nowIso(), dealId).run();
   await log(db, dealId, who, changed.map((k) => said(k, next[k])).join(" · "));
@@ -355,3 +375,86 @@ export async function portfolioCsv(db: Db): Promise<string> {
     r.structure === "revolver" ? "Revolver" : "One-time", r.sent_on, r.amount, r.amount_approved, r.amount_sent, r.agreement ? "Yes" : "No", r.ucc_filed ? "Yes" : "No", r.notes].map(cell).join(","));
   return [head.join(","), ...lines].join("\n") + "\n";
 }
+
+// ---- Sheet-style entry: record a funding in one go, add a company, remove a mistake ------------
+
+export type NewFunding = {
+  deal_id?: unknown; company?: unknown; title?: unknown; amount?: unknown; sent_on?: unknown;
+  structure?: unknown; agreement?: unknown; ucc_filed?: unknown; notes?: unknown; sector?: unknown;
+};
+
+/** Find a funded company by its exact name (ignoring case), or add it as a live funding client. */
+async function companyFor(db: Db, input: { deal_id?: unknown; company?: unknown; sector?: unknown }, who: string): Promise<{ id: string; company: string } | null> {
+  if (text(input.deal_id)) return db.prepare("SELECT id, company FROM deals WHERE id = ?").bind(text(input.deal_id)).first<{ id: string; company: string }>();
+  const name = text(input.company).slice(0, 200);
+  if (!name) return null;
+  const found = await db.prepare("SELECT id, company FROM deals WHERE lower(company) = lower(?) ORDER BY (kind = 'capital') DESC, created_at LIMIT 1").bind(name).first<{ id: string; company: string }>();
+  if (found) return found;
+  const at = nowIso(), id = crypto.randomUUID();
+  await db.prepare("INSERT INTO deals (id, company, kind, stage, ball, source, sector, created_at, updated_at) VALUES (?, ?, 'capital', 'live', 'souq', 'manual', ?, ?, ?)")
+    .bind(id, name, text(input.sector).slice(0, 60) || null, at, at).run();
+  await log(db, id, who, "Added to the Capital portfolio");
+  return { id, company: name };
+}
+
+/**
+ * Record money that already went out, in one step, the way a row goes into the sheet: company, date,
+ * amount, one-time or revolver, paperwork. It lands at Money sent. Approvers only, like marking sent.
+ */
+export async function recordFunding(db: Db, input: NewFunding, who: string, approvers: string[], today = nowIso().slice(0, 10)): Promise<CapitalRequest> {
+  if (!canDecide(who, approvers)) throw new CapitalError(403, "Recording money sent is for the capital approvers.");
+  const errors: Record<string, string> = {};
+  const amount = dollars(input.amount);
+  if (amount === undefined) errors.amount = "Use a number like 75000, 75k or 1.2m.";
+  else if (amount == null || amount <= 0) errors.amount = "Enter the amount that went out.";
+  const day = text(input.sent_on) || today;
+  if (!isDay(day)) errors.sent_on = "Use a date like 2026-12-31.";
+  else if (day > today) errors.sent_on = "That date hasn't happened yet.";
+  if (!text(input.deal_id) && !text(input.company)) errors.company = "Which company got the money?";
+  if (Object.keys(errors).length) throw new CapitalError(400, "Check the highlighted fields.", errors);
+  const co = await companyFor(db, input, who);
+  if (!co) throw new CapitalError(400, "Check the highlighted fields.", { company: "That company isn't on the desk any more." });
+
+  const structure = input.structure === "revolver" ? "revolver" : "one_time";
+  const earlier = (await db.prepare("SELECT COUNT(*) AS n FROM capital_requests WHERE deal_id = ? AND status = 'sent'").bind(co.id).first<{ n: number }>())?.n ?? 0;
+  const flag = (v: unknown) => (v === true || v === 1 || v === "1" || v === "true" ? 1 : 0);
+  const at = nowIso();
+  const r: CapitalRequest = {
+    id: crypto.randomUUID(), deal_id: co.id, kind: earlier ? "draw" : "application", purpose: "inventory",
+    title: text(input.title).slice(0, 200) || (structure === "revolver" ? "Revolver draw" : co.company), amount: amount!, status: "sent",
+    amount_approved: amount!, decided_at: at, decided_by: who, decline_reason: null, amount_sent: amount!, sent_on: day, sent_by: who,
+    sheet_url: null, notes: text(input.notes).slice(0, 4000) || null, source: "desk", requested_at: `${day}T12:00:00.000Z`, created_by: who, updated_at: at,
+    structure, agreement: flag(input.agreement), ucc_filed: flag(input.ucc_filed), import_key: null,
+  };
+  const cols = Object.keys(r);
+  await db.prepare(`INSERT INTO capital_requests (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`).bind(...Object.values(r)).run();
+  await log(db, co.id, who, `Funding recorded: ${r.title}, ${usd(r.amount_sent)} sent on ${day}${structure === "revolver" ? " (revolver)" : ""}`);
+  return r;
+}
+
+/** Put a company in the portfolio before (or without) a funding: say a sunsetting client with money due. */
+export async function addCompany(db: Db, input: { company?: unknown; sector?: unknown; health?: unknown; health_note?: unknown }, who: string) {
+  if (!text(input.company)) throw new CapitalError(400, "Check the highlighted fields.", { company: "A company needs a name." });
+  const existing = await db.prepare("SELECT id FROM deals WHERE lower(company) = lower(?) LIMIT 1").bind(text(input.company)).first<{ id: string }>();
+  const co = existing ? { id: existing.id } : await companyFor(db, input, who);
+  await updateHealth(db, co!.id, { health: text(input.health) || "tbd", ...(input.sector != null ? { sector: input.sector } : {}), ...(input.health_note != null ? { health_note: input.health_note } : {}) }, who);
+  return { deal_id: co!.id, existed: Boolean(existing) };
+}
+
+/**
+ * Take a row out, like deleting it from the sheet: a request logged by mistake, or a duplicate funding.
+ * What it was is written to the company's history first, so nothing disappears without a trace.
+ * Money already sent, approved or declined is a decision, so only approvers can remove those.
+ */
+export async function deleteRequest(db: Db, id: string, who: string, approvers: string[]) {
+  const r = await db.prepare("SELECT * FROM capital_requests WHERE id = ?").bind(id).first<CapitalRequest>();
+  if (!r) throw new CapitalError(404, "That's already gone.");
+  if (["sent", "approved", "declined"].includes(r.status) && !canDecide(who, approvers)) throw new CapitalError(403, "Removing a funding or a decision is for the capital approvers.");
+  await log(db, r.deal_id, who, `Removed ${r.status === "sent" ? "funding" : "capital request"}: ${r.title}, ${usd(r.status === "sent" ? r.amount_sent : r.amount) || "no amount"}${r.sent_on ? ` sent ${r.sent_on}` : ""} (${CAPITAL_LABEL[r.status]})`);
+  await db.prepare("DELETE FROM capital_requests WHERE id = ?").bind(id).run();
+  return r;
+}
+
+/** Every company on the desk by name, for the company picker when recording a funding. */
+export const companyNames = async (db: Db) =>
+  (await db.prepare("SELECT id, company, kind, stage FROM deals WHERE stage NOT IN ('rejected') ORDER BY (kind = 'capital') DESC, company LIMIT 1000").all<{ id: string; company: string; kind: string; stage: string }>()).results;

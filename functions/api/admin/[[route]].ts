@@ -28,6 +28,10 @@
 //   GET   capital/portfolio  every funded company with its totals and health; capital/portfolio/:dealId its fundings
 //   PATCH capital/company/:dealId  a company's health, note, sector and access checklist
 //   GET   capital/export     the whole portfolio as a spreadsheet (CSV), one row per funding
+//   POST  capital/funding    record money already sent, in one step (body: { company or deal_id, sent_on, amount, structure, ... })
+//   POST  capital/company    add a company to the portfolio (body: { company, sector, health })
+//   GET   capital/companies  every company on the desk by name, for the picker
+//   DELETE capital/:id       take out a request or funding added by mistake
 //   POST  chat/sources       what Claude can see for one client: Drive files, Asana card, emails (body: { deal_id })
 //   POST  chat               ask Claude about one client, or across all (body: { deal_id | null, messages, keep })
 //   POST  import-asana       bring the desk in line with Asana's Customer Pipeline: add
@@ -44,7 +48,7 @@ import { listPipelineCards, askClaude, askClaudeChat, getTask, taskComments, sav
 import { mirrorToAsana, sendDocsRequest, capitalMoved, checkMail, checkCalls, callsOn, addCallNotes, filesFor, folderCandidates, suggestFor } from "../../_lib/deskwork.js";
 import { listOpenFollowups, listDealFollowups, doneFollowup } from "../../_lib/calls.js";
 import { docSlotsFor } from "../../../artifacts/souq-capital/src/intake/forms.js";
-import { CapitalError, approverList, canDecide, createRequest, updateRequest, listRequests, listDealRequests, capitalTotals, requestLines, listMoneyAsks, settleMoneyAsk, clientEmails, portfolio, companyFundings, updateHealth, portfolioCsv, type CapitalRequest } from "../../_lib/capital.js";
+import { CapitalError, approverList, canDecide, createRequest, updateRequest, listRequests, listDealRequests, capitalTotals, requestLines, listMoneyAsks, settleMoneyAsk, clientEmails, portfolio, companyFundings, updateHealth, portfolioCsv, recordFunding, addCompany, deleteRequest, companyNames, type CapitalRequest } from "../../_lib/capital.js";
 import { filesToBlocks, loadSkill, type Block } from "../../_lib/underwrite.js";
 import { ChatError, cleanMessages, driveRef, readable, folderGuess, pickPrompt, parsePick, parseSkill, isSkill, withSkill, SKILLS, filesToOpen, clientPack, allClientsPack, chatSystem, type DocFile, type SkillName } from "../../_lib/chat.js";
 import {
@@ -182,6 +186,10 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
         if (route[2]) return json(200, { fundings: await companyFundings(db, route[2]) });
         return json(200, { companies: await portfolio(db) });
       }
+      if (id === "funding" && method === "POST") return json(201, { request: await recordFunding(db, body, me, approvers) });
+      if (id === "company" && !route[2] && method === "POST") return json(201, await addCompany(db, body, me));
+      if (id === "companies" && method === "GET") return json(200, { companies: await companyNames(db) });
+      if (id && !route[2] && method === "DELETE") return json(200, { removed: (await deleteRequest(db, id, me, approvers)).id });
       if (id === "company" && route[2] && method === "PATCH") return json(200, { company: await updateHealth(db, route[2], body, me) });
       if (id === "export" && method === "GET") {
         return new Response(await portfolioCsv(db), { headers: {
