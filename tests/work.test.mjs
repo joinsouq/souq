@@ -10,7 +10,7 @@ import { createDeal, getDeal, listDeals, updateDeal, syncCard, cleanInput, docsR
 import { noteText, callPrompt, parseCall, saveCallRead, listOpenFollowups, listDealFollowups, doneFollowup, syncCalls, CallsError } from "../functions/_lib/calls.ts";
 import { gaps, tidyPrompt, parseSuggestions } from "../functions/_lib/tidy.ts";
 import { buildBrief, readPrompt, parseReadings, saveReading } from "../functions/_lib/mail.ts";
-import { createRequest, updateRequest, listRequests, listDealRequests, capitalTotals, requestLines, approverList, canDecide, CapitalError, listMoneyAsks, settleMoneyAsk, clientEmails, dealStageFor, uploadsArrived } from "../functions/_lib/capital.ts";
+import { createRequest, updateRequest, listRequests, listDealRequests, capitalTotals, requestLines, approverList, canDecide, CapitalError, listMoneyAsks, settleMoneyAsk, clientEmails, dealStageFor, uploadsArrived, portfolio, companyFundings, updateHealth, portfolioCsv } from "../functions/_lib/capital.ts";
 
 const ME = "amna@joinsouq.com";
 const AHMAD = "ahmad@souq.capital";
@@ -19,7 +19,7 @@ const TEAM = [ME, AHMAD];
 function testDb() {
   const sqlite = new DatabaseSync(":memory:");
   sqlite.exec("PRAGMA foreign_keys = ON");
-  for (const f of ["0001_deal_desk.sql", "0002_mail.sql", "0003_mail_relevance.sql", "0004_mail_reading.sql", "0005_followups.sql", "0006_capital.sql", "0007_capital_mail.sql"]) sqlite.exec(readFileSync(new URL(`../migrations/${f}`, import.meta.url), "utf8"));
+  for (const f of ["0001_deal_desk.sql", "0002_mail.sql", "0003_mail_relevance.sql", "0004_mail_reading.sql", "0005_followups.sql", "0006_capital.sql", "0007_capital_mail.sql", "0008_portfolio.sql"]) sqlite.exec(readFileSync(new URL(`../migrations/${f}`, import.meta.url), "utf8"));
   const stmt = (sql, values = []) => ({
     bind: (...v) => stmt(sql, v),
     first: async () => sqlite.prepare(sql).get(...values) ?? null,
@@ -469,4 +469,67 @@ test("capital: uploads from a live brand move its draw on and leave the deal liv
   await db.prepare("UPDATE deals SET asana_gid = 'g-new' WHERE id = ?").bind(fresh.id).run();
   assert.equal(await uploadsArrived(db, "g-new"), false, "a first application moves with its Asana card instead");
   assert.equal(await uploadsArrived(db, "g-unknown"), false);
+});
+
+// ---- the portfolio ----------------------------------------------------------------------------
+
+test("portfolio: funded companies with totals, health first, and paperwork tracked per funding", async () => {
+  const db = testDb();
+  const veiled = await createDeal(db, { company: "Veiled", kind: "capital", stage: "live" }, ME);
+  const fresh = await createDeal(db, { company: "Not Funded Yet", kind: "capital" }, ME);
+  const sunset = await createDeal(db, { company: "CarePlus", kind: "capital", stage: "live" }, ME);
+  const fund = async (deal, amount, on, structure) => {
+    let r = await createRequest(db, { deal_id: deal.id, title: "x", amount, structure }, ME);
+    r = await updateRequest(db, r.id, { status: "approved", amount_approved: amount }, ME, []);
+    return updateRequest(db, r.id, { status: "sent", sent_on: on }, ME, [], "2026-12-17");
+  };
+  const a = await fund(veiled, 2200000, "2025-09-01", "revolver");
+  await fund(veiled, 150000, "2026-04-01", "revolver");
+  await fund(veiled, 50000, "2026-05-01");
+  await createRequest(db, { deal_id: veiled.id, title: "Next draw", amount: 1 }, ME);
+  await createRequest(db, { deal_id: fresh.id, title: "Applying", amount: 1 }, ME);
+  await updateHealth(db, sunset.id, { health: "sunset", health_note: "$8K due" }, ME);
+
+  const list = await portfolio(db);
+  assert.deepEqual(list.map((c) => c.company), ["Veiled", "CarePlus"], "only companies with money sent, or a health set");
+  const v = list[0];
+  assert.deepEqual([v.funded, v.fundings, v.revolver, v.one_time, v.first_on, v.last_on, v.open, v.missing_paperwork], [2400000, 3, 2350000, 50000, "2025-09-01", "2026-05-01", 1, 3]);
+  assert.deepEqual([list[1].health, list[1].health_note, list[1].funded], ["sunset", "$8K due", 0]);
+
+  await updateRequest(db, a.id, { agreement: true, ucc_filed: "1" }, ME, []);
+  assert.equal((await portfolio(db))[0].missing_paperwork, 2);
+  assert.deepEqual((await companyFundings(db, veiled.id)).map((r) => r.sent_on), ["2026-05-01", "2026-04-01", "2025-09-01"]);
+  assert.equal((await companyFundings(db, veiled.id))[2].agreement, 1);
+});
+
+test("portfolio: health and the access checklist are checked, and every change is on the record", async () => {
+  const db = testDb();
+  const d = await createDeal(db, { company: "Fadwa Masala", kind: "capital", stage: "live" }, ME);
+  await updateHealth(db, d.id, { health: "at_risk", sector: "Food", access_shopify: "yes", access_accountant: "no" }, ME);
+  const row = await db.prepare("SELECT health, sector, access_shopify, access_qb, access_accountant FROM deals WHERE id = ?").bind(d.id).first();
+  assert.deepEqual({ ...row }, { health: "at_risk", sector: "Food", access_shopify: "yes", access_qb: null, access_accountant: "no" });
+  assert.ok((await getDeal(db, d.id)).events.some((e) => e.text === "Health: At risk · Sector: Food · Shopify access: yes · Accountant access: no"));
+  await assert.rejects(updateHealth(db, d.id, { health: "great", access_bank: "maybe" }, ME), (e) => e instanceof CapitalError && Boolean(e.fields.health && e.fields.access_bank));
+  await assert.rejects(updateHealth(db, "nope", { health: "sunset" }, ME), (e) => e.status === 404);
+  const before = (await getDeal(db, d.id)).events.length;
+  await updateHealth(db, d.id, { health: "at_risk" }, ME);
+  assert.equal((await getDeal(db, d.id)).events.length, before, "no change, nothing logged");
+  await updateHealth(db, d.id, { health: "", access_shopify: "na" }, ME);
+  assert.deepEqual({ ...(await db.prepare("SELECT health, access_shopify FROM deals WHERE id = ?").bind(d.id).first()) }, { health: null, access_shopify: "na" });
+});
+
+test("portfolio: the export is one row per funding, and safe to open in a spreadsheet", async () => {
+  const db = testDb();
+  const d = await createDeal(db, { company: "=HYPERLINK(\"x\")", kind: "capital", stage: "live" }, ME);
+  await updateHealth(db, d.id, { health: "maintain", health_note: "Pays, on time" }, ME);
+  let r = await createRequest(db, { deal_id: d.id, title: "Spring PO", amount: 1000, structure: "revolver", notes: "line one\nline two" }, ME);
+  r = await updateRequest(db, r.id, { status: "approved", amount_approved: 900 }, ME, []);
+  await updateRequest(db, r.id, { status: "sent", sent_on: "2026-03-02" }, ME, [], "2026-12-17");
+  await createRequest(db, { deal_id: d.id, title: "Not sent", amount: 5 }, ME);
+  const head = (await portfolioCsv(db)).split("\n")[0];
+  assert.match(head, /^Company,Sector,Health,Health note,Funding,First round or draw,Structure,Date sent,Asked,Approved,Sent,Agreement,UCC filing,Notes$/);
+  const csv = await portfolioCsv(db);
+  assert.equal(csv.trim().split("\n").filter((l) => l.startsWith('"\'=')).length, 1, "one funding, the unsent request left out");
+  assert.ok(csv.includes('"\'=HYPERLINK(""x"")"'), "a formula-looking cell is defused");
+  assert.ok(csv.includes(',Maintain,"Pays, on time",Spring PO,Draw,Revolver,2026-03-02,1000,900,900,No,No,"line one\nline two"'));
 });

@@ -29,6 +29,7 @@ export type CapitalRequest = {
   amount: number | null; status: CapitalStatus; amount_approved: number | null; decided_at: string | null; decided_by: string | null; decline_reason: string | null;
   amount_sent: number | null; sent_on: string | null; sent_by: string | null; sheet_url: string | null; notes: string | null; source: string;
   requested_at: string; created_by: string; updated_at: string;
+  structure: "one_time" | "revolver"; agreement: number; ucc_filed: number; import_key: string | null;
 };
 export type CapitalRow = CapitalRequest & { company: string; deal_stage: string };
 
@@ -58,7 +59,7 @@ export const canDecide = (who: string, approvers: string[]) => approvers.length 
 
 // ---- Logging a request ---------------------------------------------------------------
 
-export type NewRequest = { deal_id: string; title?: unknown; amount?: unknown; kind?: unknown; purpose?: unknown; sheet_url?: unknown; notes?: unknown };
+export type NewRequest = { deal_id: string; title?: unknown; amount?: unknown; kind?: unknown; purpose?: unknown; sheet_url?: unknown; notes?: unknown; structure?: unknown };
 
 export async function createRequest(db: Db, input: NewRequest, who: string, source: "desk" | "website" = "desk"): Promise<CapitalRequest> {
   const errors: Record<string, string> = {};
@@ -81,6 +82,7 @@ export async function createRequest(db: Db, input: NewRequest, who: string, sour
     id: crypto.randomUUID(), deal_id: deal.id, kind, purpose, title, amount: amount ?? null, status: "requested",
     amount_approved: null, decided_at: null, decided_by: null, decline_reason: null, amount_sent: null, sent_on: null, sent_by: null,
     sheet_url: sheet || null, notes: text(input.notes).slice(0, 4000) || null, source, requested_at: at, created_by: who, updated_at: at,
+    structure: input.structure === "revolver" ? "revolver" : "one_time", agreement: 0, ucc_filed: 0, import_key: null,
   };
   const cols = Object.keys(r);
   await db.prepare(`INSERT INTO capital_requests (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`).bind(...Object.values(r)).run();
@@ -93,6 +95,7 @@ export async function createRequest(db: Db, input: NewRequest, who: string, sour
 export type RequestPatch = {
   status?: unknown; title?: unknown; amount?: unknown; purpose?: unknown; kind?: unknown; sheet_url?: unknown; notes?: unknown;
   amount_approved?: unknown; decline_reason?: unknown; amount_sent?: unknown; sent_on?: unknown;
+  structure?: unknown; agreement?: unknown; ucc_filed?: unknown;
 };
 
 /**
@@ -113,6 +116,11 @@ export async function updateRequest(db: Db, id: string, patch: RequestPatch, who
   if ("kind" in patch && ["application", "draw"].includes(text(patch.kind))) next.kind = text(patch.kind) as CapitalRequest["kind"];
   if ("sheet_url" in patch) { const v = text(patch.sheet_url); v && !/^https:\/\//.test(v) ? (errors.sheet_url = "Paste the full link, starting with https://") : (next.sheet_url = v || null); }
   if ("notes" in patch) next.notes = text(patch.notes).slice(0, 4000) || null;
+  if ("structure" in patch && (patch.structure === "one_time" || patch.structure === "revolver")) next.structure = patch.structure;
+  // The paperwork on a funding: the signed agreement and the UCC filing.
+  const flag = (v: unknown) => (v === true || v === 1 || v === "1" || v === "true" ? 1 : 0);
+  if ("agreement" in patch) next.agreement = flag(patch.agreement);
+  if ("ucc_filed" in patch) next.ucc_filed = flag(patch.ucc_filed);
 
   const to = "status" in patch ? (text(patch.status) as CapitalStatus) : before.status;
   if (!CAPITAL_STATUSES.includes(to)) throw new CapitalError(400, "That isn't a step a request can be at.");
@@ -252,4 +260,98 @@ export async function uploadsArrived(db: Db, asanaGid: string, who = "Founder up
     await log(db, deal.id, who, `Documents uploaded. Capital request moved to Due diligence: ${r.title}`);
   }
   return true;
+}
+
+// ---- The portfolio: every company Souq has funded, and how it's doing ---------------------------
+
+export const HEALTH = ["maintain", "monitor", "at_risk", "sunset", "tbd"] as const;
+export type Health = (typeof HEALTH)[number];
+export const HEALTH_LABEL: Record<Health, string> = { maintain: "Maintain", monitor: "Monitor closely", at_risk: "At risk", sunset: "Sunset", tbd: "To decide" };
+export const ACCESS = ["access_shopify", "access_qb", "access_bank", "access_accountant"] as const;
+type AccessKey = (typeof ACCESS)[number];
+const ACCESS_LABEL: Record<AccessKey, string> = { access_shopify: "Shopify", access_qb: "QuickBooks", access_bank: "Bank (read-only)", access_accountant: "Accountant" };
+const ACCESS_VALUES = ["yes", "no", "na"] as const;
+
+export type PortfolioCompany = {
+  deal_id: string; company: string; stage: string; sector: string | null; health: Health | null; health_note: string | null;
+  access: Record<AccessKey, string | null>;
+  funded: number; fundings: number; revolver: number; one_time: number; first_on: string | null; last_on: string | null;
+  open: number; missing_paperwork: number;
+};
+
+/**
+ * Every company with money sent, newest funding first, with its totals. A company shows here once Souq has
+ * sent it money, or once someone has set its health (so a sunsetting company with a balance due stays visible).
+ */
+export async function portfolio(db: Db): Promise<PortfolioCompany[]> {
+  const rows = (await db.prepare(
+    "SELECT d.id AS deal_id, d.company, d.stage, d.sector, d.health, d.health_note, d.access_shopify, d.access_qb, d.access_bank, d.access_accountant, " +
+    "COALESCE(SUM(CASE WHEN r.status = 'sent' THEN r.amount_sent END), 0) AS funded, " +
+    "COUNT(CASE WHEN r.status = 'sent' THEN 1 END) AS fundings, " +
+    "COALESCE(SUM(CASE WHEN r.status = 'sent' AND r.structure = 'revolver' THEN r.amount_sent END), 0) AS revolver, " +
+    "COALESCE(SUM(CASE WHEN r.status = 'sent' AND r.structure <> 'revolver' THEN r.amount_sent END), 0) AS one_time, " +
+    "MIN(CASE WHEN r.status = 'sent' THEN r.sent_on END) AS first_on, MAX(CASE WHEN r.status = 'sent' THEN r.sent_on END) AS last_on, " +
+    "COUNT(CASE WHEN r.status IN ('requested', 'docs', 'diligence', 'approved') THEN 1 END) AS open, " +
+    "COUNT(CASE WHEN r.status = 'sent' AND (r.agreement = 0 OR r.ucc_filed = 0) THEN 1 END) AS missing_paperwork " +
+    "FROM deals d LEFT JOIN capital_requests r ON r.deal_id = d.id GROUP BY d.id " +
+    "HAVING fundings > 0 OR d.health IS NOT NULL ORDER BY last_on DESC, d.company",
+  ).all<Record<string, unknown>>()).results;
+  return rows.map((r) => ({
+    deal_id: String(r.deal_id), company: String(r.company), stage: String(r.stage), sector: (r.sector as string) ?? null,
+    health: (HEALTH as readonly string[]).includes(String(r.health)) ? (r.health as Health) : null, health_note: (r.health_note as string) ?? null,
+    access: Object.fromEntries(ACCESS.map((k) => [k, (r[k] as string) ?? null])) as Record<AccessKey, string | null>,
+    funded: Number(r.funded), fundings: Number(r.fundings), revolver: Number(r.revolver), one_time: Number(r.one_time),
+    first_on: (r.first_on as string) ?? null, last_on: (r.last_on as string) ?? null, open: Number(r.open), missing_paperwork: Number(r.missing_paperwork),
+  }));
+}
+
+/** One company's fundings, newest first, for the portfolio's detail. */
+export const companyFundings = async (db: Db, dealId: string) =>
+  (await db.prepare("SELECT * FROM capital_requests WHERE deal_id = ? AND status = 'sent' ORDER BY sent_on DESC, requested_at DESC LIMIT 500").bind(dealId).all<CapitalRequest>()).results;
+
+export type HealthPatch = { sector?: unknown; health?: unknown; health_note?: unknown } & Partial<Record<AccessKey, unknown>>;
+
+/** Change a company's health, note, sector or access checklist. Every change is written to its history. */
+export async function updateHealth(db: Db, dealId: string, patch: HealthPatch, who: string) {
+  const before = await db.prepare("SELECT id, sector, health, health_note, access_shopify, access_qb, access_bank, access_accountant FROM deals WHERE id = ?").bind(dealId).first<Record<string, string | null>>();
+  if (!before) throw new CapitalError(404, "That company isn't on the desk any more.");
+  const next: Record<string, string | null> = {};
+  const errors: Record<string, string> = {};
+  if ("health" in patch) {
+    const v = text(patch.health);
+    if (v && !(HEALTH as readonly string[]).includes(v)) errors.health = "Pick one of the listed statuses.";
+    else next.health = v || null;
+  }
+  if ("health_note" in patch) next.health_note = text(patch.health_note).slice(0, 500) || null;
+  if ("sector" in patch) next.sector = text(patch.sector).slice(0, 60) || null;
+  for (const k of ACCESS) {
+    if (!(k in patch)) continue;
+    const v = text(patch[k]);
+    if (v && !(ACCESS_VALUES as readonly string[]).includes(v)) errors[k] = "Use yes, no or not needed.";
+    else next[k] = v || null;
+  }
+  if (Object.keys(errors).length) throw new CapitalError(400, "Check the highlighted fields.", errors);
+  const changed = Object.keys(next).filter((k) => next[k] !== before[k]);
+  if (!changed.length) return before;
+  const said = (k: string, v: string | null) =>
+    k === "health" ? `Health: ${v ? HEALTH_LABEL[v as Health] : "not set"}` :
+    k === "health_note" ? `Health note: ${v || "cleared"}` :
+    k === "sector" ? `Sector: ${v || "cleared"}` :
+    `${ACCESS_LABEL[k as AccessKey]} access: ${v === "yes" ? "yes" : v === "no" ? "no" : v === "na" ? "not needed" : "not set"}`;
+  await db.prepare(`UPDATE deals SET ${changed.map((k) => `${k} = ?`).join(", ")}, updated_at = ? WHERE id = ?`).bind(...changed.map((k) => next[k]), nowIso(), dealId).run();
+  await log(db, dealId, who, changed.map((k) => said(k, next[k])).join(" · "));
+  return { ...before, ...next };
+}
+
+/** The whole portfolio as a spreadsheet, one row per funding: the way out of the desk, any time. */
+export async function portfolioCsv(db: Db): Promise<string> {
+  const rows = (await db.prepare(
+    "SELECT d.company, d.sector, d.health, d.health_note, r.title, r.kind, r.structure, r.sent_on, r.amount, r.amount_approved, r.amount_sent, r.agreement, r.ucc_filed, r.notes " +
+    "FROM capital_requests r JOIN deals d ON d.id = r.deal_id WHERE r.status = 'sent' ORDER BY r.sent_on, d.company",
+  ).all<Record<string, unknown>>()).results;
+  const cell = (v: unknown) => { const t = v == null ? "" : String(v); return /[",\n]/.test(t) || /^[=+\-@]/.test(t) ? `"${(/^[=+\-@]/.test(t) ? "'" : "") + t.replace(/"/g, '""')}"` : t; };
+  const head = ["Company", "Sector", "Health", "Health note", "Funding", "First round or draw", "Structure", "Date sent", "Asked", "Approved", "Sent", "Agreement", "UCC filing", "Notes"];
+  const lines = rows.map((r) => [r.company, r.sector, r.health ? HEALTH_LABEL[r.health as Health] : "", r.health_note, r.title, r.kind === "application" ? "First round" : "Draw",
+    r.structure === "revolver" ? "Revolver" : "One-time", r.sent_on, r.amount, r.amount_approved, r.amount_sent, r.agreement ? "Yes" : "No", r.ucc_filed ? "Yes" : "No", r.notes].map(cell).join(","));
+  return [head.join(","), ...lines].join("\n") + "\n";
 }

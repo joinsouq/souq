@@ -269,7 +269,9 @@ The Capital tab is the funding pipeline. Funding deals live there, not on the Bo
 - **Ask** knows a client's requests and where each one stands, so due diligence on a draw can run there with the underwriting skill.
 - **Spotted in email.** When Claude reads a client's emails (in any connected Gmail) it also notes whether they are asking Souq for money, how much and for what. Those asks show at the top of the Capital tab, to log as a request in one click or set aside. Each request also lists the emails with that client. Safeer connects his own Gmail from the Capital tab or the Inbox; only he can approve that with Google.
 
-Table: `capital_requests` (migration `0006_capital.sql`). Money asks live on `mail_threads` (migration `0007_capital_mail.sql`).
+- **Portfolio.** The Capital tab's Portfolio view replaces the "Souq Capital Planning" sheet's Capital Needs and Companies tabs. Every funding is a request at Money sent, marked one-time or revolver, with ticks for the signed agreement and the UCC filing. Each funded company has a health (Maintain, Monitor closely, At risk, Sunset, To decide), a note, and an access checklist (Shopify, QuickBooks, bank read-only, accountant). "Export to spreadsheet" downloads every funding as a CSV at any time. The sheet was imported once on Dec 17, 2026; record new fundings on the desk, not in the sheet. Investors stay in the sheet.
+
+Table: `capital_requests` (migration `0006_capital.sql`). Portfolio fields: migration `0008_portfolio.sql`. Money asks live on `mail_threads` (migration `0007_capital_mail.sql`).
 
 ## Viktor in Slack
 

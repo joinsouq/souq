@@ -691,6 +691,7 @@ type CapRequest = {
   amount: number | null; status: CapStatus; amount_approved: number | null; decided_at: string | null; decided_by: string | null; decline_reason: string | null;
   amount_sent: number | null; sent_on: string | null; sent_by: string | null; sheet_url: string | null; notes: string | null; source: string;
   requested_at: string; created_by: string; updated_at: string;
+  structure?: "one_time" | "revolver"; agreement?: number; ucc_filed?: number;
 };
 type MoneyAsk = { mailbox: string; thread_id: string; deal_id: string; company: string; subject: string | null; from_name: string | null; last_at: string | null; amount: number | null; what: string; gist: string | null };
 type ClientEmail = { mailbox: string; thread_id: string; subject: string | null; from_name: string | null; last_at: string | null; gist: string | null; owe: string | null; owe_side: string | null };
@@ -733,7 +734,7 @@ function Capital({ me, deals, onOpenDeal, onAsk, onAuth }: { me: Me; deals: Deal
   const [error, setError] = useState("");
   const [openId, setOpenId] = useState<string | null>(null);
   const [adding, setAdding] = useState<CapSeed | null>(null);
-  const [mode, setMode] = useState<"pipeline" | "clients">("pipeline");
+  const [mode, setMode] = useState<"pipeline" | "clients" | "portfolio">("pipeline");
   const fail = useCallback((e: unknown) => { const err = e as ApiError; if (err.status === 401) onAuth(err.data?.clientId); else setError(err.data?.error || "That didn't go through. Try again."); }, [onAuth]);
   const load = useCallback(async () => { try { setData(await api<CapData>("capital")); setError(""); } catch (e) { fail(e); } }, [fail]);
   useEffect(() => { load(); }, [load]);
@@ -743,8 +744,9 @@ function Capital({ me, deals, onOpenDeal, onAsk, onAuth }: { me: Me; deals: Deal
   const t = data.totals;
   const asks = data.asks || [];
   const by = (s: CapStatus) => data.requests.filter((r) => r.status === s).sort((a, b) => a.updated_at.localeCompare(b.updated_at));
-  const recent = (r: CapRequest) => daysIn(r.updated_at) <= 60;
-  const history = [...by("sent").filter((r) => !recent(r)), ...by("declined")].sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+  // Money sent shows the last 60 days by the day it went out; everything older is in Portfolio.
+  const recent = (r: CapRequest) => daysIn(r.sent_on ? `${r.sent_on}T12:00:00Z` : r.updated_at) <= 60;
+  const history = by("declined").sort((a, b) => b.updated_at.localeCompare(a.updated_at));
   const inMotion = t.requested.amount + (t.docs?.amount ?? 0) + t.diligence.amount + t.approved.amount;
   const stale = [...by("requested"), ...by("docs"), ...by("diligence")].filter((r) => daysIn(r.updated_at) >= STALE_DAYS);
   const mailOn = me.mail?.connected;
@@ -774,13 +776,14 @@ function Capital({ me, deals, onOpenDeal, onAsk, onAuth }: { me: Me; deals: Deal
           <div className="dd-seg-toggle" role="group" aria-label="View">
             <button type="button" aria-pressed={mode === "pipeline"} onClick={() => setMode("pipeline")}>Pipeline</button>
             <button type="button" aria-pressed={mode === "clients"} onClick={() => setMode("clients")}>By client</button>
+            <button type="button" aria-pressed={mode === "portfolio"} onClick={() => setMode("portfolio")}>Portfolio</button>
           </div>
           <button type="button" className="dd-btn dd-btn-primary" onClick={() => setAdding({})}>New request</button>
         </div>
       </section>
       {error && <p className="dd-error" role="alert">{error}</p>}
 
-      <section className="dd-cap-hero" aria-label="Where the money is">
+      {mode !== "portfolio" && <section className="dd-cap-hero" aria-label="Where the money is">
         <div className="dd-cap-hero-nums">
           <div>
             <span className="dd-cap-label">In motion</span>
@@ -804,9 +807,9 @@ function Capital({ me, deals, onOpenDeal, onAsk, onAuth }: { me: Me; deals: Deal
             </li>
           ))}
         </ul>
-      </section>
+      </section>}
 
-      {(asks.length > 0 || !mailOn || by("approved").length > 0 || stale.length > 0 || data.unstarted.length > 0) && (
+      {mode !== "portfolio" && (asks.length > 0 || !mailOn || by("approved").length > 0 || stale.length > 0 || data.unstarted.length > 0) && (
         <section className="dd-cap-next" aria-label="Up next">
           <div className="dd-cap-box">
             <header><h2>Spotted in email</h2>{asks.length > 0 && <span className="dd-group-n">{asks.length}</span>}</header>
@@ -901,11 +904,13 @@ function Capital({ me, deals, onOpenDeal, onAsk, onAuth }: { me: Me; deals: Deal
         </div>
       )}
 
+      {mode === "portfolio" && <Portfolio onDeal={onOpenDeal} onFail={fail} />}
+
       {mode === "clients" && <CapitalClients requests={data.requests} asks={asks} onOpen={setOpenId} onDeal={onOpenDeal} />}
 
-      {history.length > 0 && (
+      {mode !== "portfolio" && history.length > 0 && (
         <details className="dd-cap-history">
-          <summary>History <span className="dd-group-n">{history.length}</span></summary>
+          <summary>Declined <span className="dd-group-n">{history.length}</span></summary>
           <ul>
             {history.map((r) => (
               <li key={r.id}><button type="button" onClick={() => setOpenId(r.id)}>
@@ -1157,6 +1162,148 @@ function CapitalForm({ deals, seed, onClose, onAdded, onAuth }: {
         <div className="dd-actions dd-wide"><button type="submit" className="dd-btn dd-btn-primary" disabled={busy}>{busy ? "Saving…" : "Log request"}</button><button type="button" className="dd-link" onClick={onClose}>Cancel</button></div>
       </form>
     </Panel>
+  );
+}
+
+// ---- Portfolio: every company Souq has funded, and how it's doing -------------------------------
+
+type Health = "maintain" | "monitor" | "at_risk" | "sunset" | "tbd";
+type Access = "yes" | "no" | "na" | null;
+type AccessKey = "access_shopify" | "access_qb" | "access_bank" | "access_accountant";
+type PortfolioCompany = {
+  deal_id: string; company: string; stage: Stage; sector: string | null; health: Health | null; health_note: string | null;
+  access: Record<AccessKey, Access>; funded: number; fundings: number; revolver: number; one_time: number;
+  first_on: string | null; last_on: string | null; open: number; missing_paperwork: number;
+};
+const HEALTH_LABEL: Record<Health, string> = { maintain: "Maintain", monitor: "Monitor closely", at_risk: "At risk", sunset: "Sunset", tbd: "To decide" };
+/** "Sep 15, 2025": portfolio dates span years, so they always carry one. */
+const dayYear = (iso: string) => new Date(`${iso.slice(0, 10)}T12:00:00Z`).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" });
+const HEALTH_ORDER: Health[] = ["at_risk", "monitor", "tbd", "maintain", "sunset"];
+const ACCESS_KEYS: { k: AccessKey; label: string }[] = [
+  { k: "access_shopify", label: "Shopify" }, { k: "access_qb", label: "QuickBooks" }, { k: "access_bank", label: "Bank" }, { k: "access_accountant", label: "Accountant" },
+];
+const ACCESS_NEXT: Record<string, Access> = { null: "yes", yes: "no", no: "na", na: null };
+const ACCESS_SAY: Record<string, string> = { yes: "yes", no: "no", na: "not needed", null: "not set" };
+
+function Portfolio({ onDeal, onFail }: { onDeal: (id: string) => void; onFail: (e: unknown) => void }) {
+  const [list, setList] = useState<PortfolioCompany[] | null>(null);
+  const [filter, setFilter] = useState<Health | "all" | "none">("all");
+  const [open, setOpen] = useState<string | null>(null);
+  const [q, setQ] = useState("");
+  const load = useCallback(async () => { try { setList((await api<{ companies: PortfolioCompany[] }>("capital/portfolio")).companies); } catch (e) { onFail(e); } }, [onFail]);
+  useEffect(() => { load(); }, [load]);
+  if (!list) return <p className="dd-muted dd-empty">Loading…</p>;
+
+  const total = list.reduce((n, c) => n + c.funded, 0);
+  const revolver = list.reduce((n, c) => n + c.revolver, 0);
+  const count = (h: Health) => list.filter((c) => c.health === h).length;
+  const paperwork = list.reduce((n, c) => n + c.missing_paperwork, 0);
+  const shown = list
+    .filter((c) => filter === "all" || (filter === "none" ? !c.health : c.health === filter))
+    .filter((c) => !q.trim() || `${c.company} ${c.sector || ""} ${c.health_note || ""}`.toLowerCase().includes(q.trim().toLowerCase()))
+    .sort((a, b) => HEALTH_ORDER.indexOf(a.health ?? "tbd") - HEALTH_ORDER.indexOf(b.health ?? "tbd") || (b.last_on || "").localeCompare(a.last_on || ""));
+
+  async function save(c: PortfolioCompany, patch: Record<string, unknown>) {
+    setList((l) => l && l.map((x) => (x.deal_id === c.deal_id ? { ...x, ...patch, access: { ...x.access, ...Object.fromEntries(Object.entries(patch).filter(([k]) => k.startsWith("access_"))) } } as PortfolioCompany : x)));
+    try { await api(`capital/company/${c.deal_id}`, "PATCH", patch); } catch (e) { onFail(e); load(); }
+  }
+
+  return (
+    <div className="dd-port">
+      <div className="dd-port-stats">
+        <div><span className="dd-cap-label">Deployed, all time</span><strong>{usd(total)}</strong><span className="dd-small dd-muted">{list.reduce((n, c) => n + c.fundings, 0)} fundings · {list.filter((c) => c.fundings).length} companies</span></div>
+        <div><span className="dd-cap-label">Revolving lines</span><strong>{usd(revolver)}</strong><span className="dd-small dd-muted">{usd(total - revolver)} one-time</span></div>
+        <div className={count("at_risk") ? "dd-port-warn" : undefined}><span className="dd-cap-label">Watch list</span><strong>{count("at_risk") + count("monitor")}</strong><span className="dd-small dd-muted">{count("at_risk")} at risk · {count("monitor")} monitor</span></div>
+        <div><span className="dd-cap-label">Paperwork missing</span><strong>{paperwork}</strong><span className="dd-small dd-muted">fundings without a signed agreement or UCC filing marked</span></div>
+      </div>
+
+      <div className="dd-port-tools">
+        <div className="dd-port-chips" role="group" aria-label="Filter by health">
+          {(["all", ...HEALTH_ORDER, "none"] as const).map((h) => {
+            const n = h === "all" ? list.length : h === "none" ? list.filter((c) => !c.health).length : count(h);
+            if (h !== "all" && !n) return null;
+            return <button key={h} type="button" aria-pressed={filter === h} onClick={() => setFilter(h)}>{h === "all" ? "All" : h === "none" ? "Not set" : HEALTH_LABEL[h]} <span>{n}</span></button>;
+          })}
+        </div>
+        <div className="dd-port-right">
+          <input className="dd-input dd-port-search" type="search" placeholder="Search companies" value={q} onChange={(e) => setQ(e.target.value)} />
+          <a className="dd-btn dd-btn-sm" href="/api/admin/capital/export" download>Export to spreadsheet</a>
+        </div>
+      </div>
+
+      <div className="dd-port-list">
+        {shown.map((c) => (
+          <article key={c.deal_id} className={`dd-port-row${open === c.deal_id ? " dd-port-open" : ""}`}>
+            <div className="dd-port-main">
+              <button type="button" className="dd-port-name" onClick={() => setOpen(open === c.deal_id ? null : c.deal_id)} aria-expanded={open === c.deal_id}>
+                <Mono name={c.company} />
+                <span><strong>{c.company}</strong><span className="dd-small dd-muted">{[c.sector, c.fundings ? `${c.fundings} funding${c.fundings === 1 ? "" : "s"}` : null, c.last_on ? `last ${dayYear(c.last_on)}` : null].filter(Boolean).join(" · ")}</span></span>
+              </button>
+              <div className="dd-port-money"><strong>{usd(c.funded)}</strong>{c.revolver > 0 && <span className="dd-small dd-muted">{c.revolver === c.funded ? "revolver" : `${usd(c.revolver)} revolver`}</span>}</div>
+              <div className="dd-port-health">
+                <select className={`dd-health dd-health-${c.health || "none"}`} value={c.health || ""} onChange={(e) => save(c, { health: e.target.value || null })} aria-label={`Health of ${c.company}`}>
+                  <option value="">Not set</option>
+                  {HEALTH_ORDER.map((h) => <option key={h} value={h}>{HEALTH_LABEL[h]}</option>)}
+                </select>
+                <NoteEdit value={c.health_note} onSave={(v) => save(c, { health_note: v })} label={`Note on ${c.company}`} />
+              </div>
+              <div className="dd-port-access" aria-label="Access">
+                {ACCESS_KEYS.map(({ k, label }) => {
+                  const v = c.access[k];
+                  return (
+                    <button key={k} type="button" className={`dd-acc dd-acc-${v || "unset"}`} title={`${label}: ${ACCESS_SAY[String(v)]}. Click to change.`} onClick={() => save(c, { [k]: ACCESS_NEXT[String(v)] })}>
+                      <span aria-hidden="true">{v === "yes" ? "✓" : v === "no" ? "✕" : v === "na" ? "–" : "?"}</span>{label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+            {c.missing_paperwork > 0 && <p className="dd-small dd-muted dd-port-flag">Paperwork: {c.missing_paperwork} of {c.fundings} funding{c.fundings === 1 ? "" : "s"} not marked as signed and UCC filed</p>}
+            {open === c.deal_id && <Fundings company={c} onDeal={() => onDeal(c.deal_id)} onFail={onFail} onChanged={load} />}
+          </article>
+        ))}
+        {shown.length === 0 && <p className="dd-muted dd-empty">No companies match.</p>}
+      </div>
+    </div>
+  );
+}
+
+/** A note that saves when you leave the box. */
+function NoteEdit({ value, onSave, label }: { value: string | null; onSave: (v: string) => void; label: string }) {
+  const [v, setV] = useState(value || "");
+  useEffect(() => setV(value || ""), [value]);
+  return <input className="dd-input dd-port-note" value={v} placeholder="Add a note" aria-label={label} onChange={(e) => setV(e.target.value)} onBlur={() => v !== (value || "") && onSave(v)} onKeyDown={(e) => e.key === "Enter" && (e.target as HTMLInputElement).blur()} />;
+}
+
+function Fundings({ company, onDeal, onFail, onChanged }: { company: PortfolioCompany; onDeal: () => void; onFail: (e: unknown) => void; onChanged: () => void }) {
+  const [rows, setRows] = useState<CapRequest[] | null>(null);
+  const load = useCallback(() => api<{ fundings: CapRequest[] }>(`capital/portfolio/${company.deal_id}`).then((x) => setRows(x.fundings)).catch(onFail), [company.deal_id, onFail]);
+  useEffect(() => { load(); }, [load]);
+  async function flag(r: CapRequest, k: "agreement" | "ucc_filed") {
+    setRows((l) => l && l.map((x) => (x.id === r.id ? { ...x, [k]: x[k] ? 0 : 1 } : x)));
+    try { await api(`capital/${r.id}`, "PATCH", { [k]: r[k] ? 0 : 1 }); onChanged(); } catch (e) { onFail(e); load(); }
+  }
+  if (!rows) return <p className="dd-small dd-muted dd-port-sub">Loading…</p>;
+  return (
+    <div className="dd-port-sub">
+      <table className="dd-port-table">
+        <thead><tr><th>Sent</th><th>Funding</th><th className="dd-num">Amount</th><th>Type</th><th>Agreement</th><th>UCC</th><th>Notes</th></tr></thead>
+        <tbody>
+          {rows.map((r) => (
+            <tr key={r.id}>
+              <td>{r.sent_on ? dayYear(r.sent_on) : ""}</td>
+              <td>{r.title}</td>
+              <td className="dd-num">{usd(r.amount_sent)}</td>
+              <td>{r.structure === "revolver" ? "Revolver" : "One-time"}</td>
+              <td><label className="dd-check"><input type="checkbox" checked={!!r.agreement} onChange={() => flag(r, "agreement")} /><span className="dd-sr">Signed agreement on file</span></label></td>
+              <td><label className="dd-check"><input type="checkbox" checked={!!r.ucc_filed} onChange={() => flag(r, "ucc_filed")} /><span className="dd-sr">UCC filed</span></label></td>
+              <td className="dd-small dd-muted dd-port-notes">{(r.notes || "").split("\n").filter((l) => !l.startsWith("Imported from")).join(" · ")}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <button type="button" className="dd-link dd-small" onClick={onDeal}>Open {company.company} on the desk</button>
+    </div>
   );
 }
 
