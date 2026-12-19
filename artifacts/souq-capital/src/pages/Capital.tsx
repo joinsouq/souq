@@ -15,7 +15,7 @@ const STEPS = [
   { title: "Intro call and terms", body: "If it looks like a fit, we walk through the business and the buy on a call, then send proposed terms." },
   { title: "Share documents", body: "You get a private link to upload financials and sales reports. We review them, confirm the terms, and we both sign." },
   { title: "Get funded", body: "We pay your supplier, contractor, or business directly, so the money goes where it's needed." },
-  { title: "Repay as you sell", body: "Each month you share a set percentage of the profit on the inventory we funded. No sales, no payment." },
+  { title: "Repay as you sell", body: "Each month you return our share of the cost of what sold, plus a set percentage of its profit. No minimum payment and no fixed repayment date." },
 ];
 
 const FUND = [
@@ -32,8 +32,8 @@ const FUND = [
 ];
 
 const COMPARE: { name: string; points: string[]; souq?: boolean }[] = [
-  { name: "Souq Capital", souq: true, points: ["No interest", "No equity", "Repay only as you sell", "Inventory or services", "We only earn when you do"] },
-  { name: "Bank loans", points: ["Interest", "Collateral and personal guarantees", "Fixed monthly payments"] },
+  { name: "Souq Capital", souq: true, points: ["No interest", "No equity", "No fixed payment schedule", "Inventory or services", "We only earn when you do"] },
+  { name: "Bank loans", points: ["Interest", "Rigid terms", "Fixed monthly payments"] },
   { name: "Venture capital", points: ["Equity dilution", "Loss of control", "Built for a few huge outcomes"] },
   { name: "Revenue-based lenders", points: ["Fees that work like interest", "Fixed payments, sold or not", "Usually inventory only"] },
   { name: "Credit cards and lines", points: ["High interest", "Variable payback", "Limits that don't grow with you"] },
@@ -60,7 +60,7 @@ const REVIEWS = [
   },
   {
     quote: "Souq gave us the confidence to say yes to a $100K+ contract.",
-    story: "Skyward needed upfront funds to start a large contract. Souq funded it without collateral, and the project was delivered.",
+    story: "Skyward needed upfront funds to start a large contract. Souq funded it interest-free, and the project was delivered.",
     company: "Skyward Building Services",
     who: "Rudwan, President",
   },
@@ -69,7 +69,7 @@ const REVIEWS = [
 const FAQS = [
   {
     q: "Is this a loan?",
-    a: "No. Souq Capital funds inventory or a service contract and shares in the profit as it sells. There's no interest rate and no fixed payment. If nothing sells in a month, you don't owe anything that month.",
+    a: "No. Souq Capital invests through a profit-sharing agreement, not a loan. As the inventory or contract we fund brings in sales, we get back our share of its cost plus a percentage of the profit, with no interest, no minimum payment and no fixed repayment date. If it doesn't sell as expected, we share in the loss. Our investment is secured by the business's assets and backed by an owner guarantee, and it can become due in full if the agreement is breached.",
   },
   {
     q: "Do you take equity?",
