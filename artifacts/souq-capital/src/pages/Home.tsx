@@ -55,7 +55,7 @@ const REVIEWS = [
   {
     quote: "Souq gave us the confidence to say yes to a $100K+ contract.",
     story:
-      "Skyward needed upfront funds to launch a big contract. Souq stepped in with stress-free, non-collateral capital — the project was won and delivered with ease.",
+      "Skyward needed upfront funds to launch a big contract. Souq stepped in with flexible, interest-free capital, and the project was won and delivered with ease.",
     company: "Skyward Building Services",
     founder: "Rudwan (President)",
     img: "https://framerusercontent.com/images/jgskvYZ0Y28pOB26fBlltLNY.png",
@@ -65,11 +65,11 @@ const REVIEWS = [
 const FAQS = [
   {
     q: "What kinds of capital do you offer?",
-    a: "We offer inventory financing and service contract funding. We pay your suppliers upfront on your behalf, and you pay us back as you sell — with a shared percentage of profit. No fixed payments, no interest.",
+    a: "We offer inventory financing and service contract funding. We pay your suppliers upfront on your behalf. As the inventory sells, you return our share of its cost plus a shared percentage of the profit. No fixed payments, no interest.",
   },
   {
     q: "Is this a loan?",
-    a: "No. Souq Capital provides non-debt working capital through a profit-sharing model. We only get repaid as you sell, and only take a percentage of profit on Souq inventory — never a fixed payment or interest rate.",
+    a: "No. Souq Capital invests through a profit-sharing agreement, not a loan. As Souq-funded inventory sells, we get back our share of its cost plus a percentage of the profit, with no interest, no minimum payment and no fixed repayment date. If the inventory doesn't sell as expected, we share in the loss. Our investment is secured by the business's assets and backed by an owner guarantee, and it can become due in full if the agreement is breached.",
   },
   {
     q: "Do you take equity?",
@@ -232,7 +232,7 @@ export default function Home() {
               <p className="body-h3 font-bold text-[#14181A]">The funding world is broken.</p>
               <ul className="flex flex-col gap-2 list-none p-0 m-0">
                 <li>
-                  <p className="body-p text-[#14181A]">Banks offer rigid loans with collateral</p>
+                  <p className="body-p text-[#14181A]">Banks offer rigid loans with fixed payments, whatever your sales</p>
                 </li>
                 <li>
                   <p className="body-p text-[#14181A]">VCs take ownership and control</p>
@@ -286,7 +286,7 @@ export default function Home() {
                 <h4 className="step-h4 text-[#14181A]">Shared profit as you sell</h4>
               </div>
               <p className="body-p text-[#666]">
-                Only pay when product sells. A monthly invoice for a small percentage of profit on Souq inventory.
+                Pay as product sells. Each month, you return our share of the cost of what sold, plus a small percentage of the profit on Souq inventory.
               </p>
             </ScrollReveal>
           </div>
@@ -319,7 +319,7 @@ export default function Home() {
                   {[
                     "Interest Free",
                     "Equity Free",
-                    "Payback when you sell",
+                    "No Fixed Payment Schedule",
                     "Flexible Use (Goods & Services)",
                     "Aligned Incentives",
                   ].map((item) => (
