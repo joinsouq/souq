@@ -235,9 +235,21 @@ More > **Fill in missing details** (also offered at the top of Today when deals 
 ### What no longer needs Asana
 
 - **New applications land on the desk complete.** The website hands the desk the founder's own answers (contact, email, what they want, the amount for funding, and their Drive folder), not what can be read back off the Asana card.
-- **Document requests are sent from the desk.** Moving a deal to Documents requested emails the founder their private upload link, once per deal. The desk sends it itself when it has the link and a contact email. While the deal still has an Asana card, the card is marked as sent before it moves, which is what stops Asana's own trigger sending a second email; if the card can't be marked, the desk sends nothing and Asana's trigger does it, as before. A deal with no Asana card just gets the email. Code: `sendDocsRequest` in `functions/_lib/deskwork.ts`.
+- **Document requests are sent from the desk.** Moving a deal to Documents requested emails the founder their private upload link, once per deal. The desk sends it itself when it has the link and a contact email. While the deal still has an Asana card, the card is marked as sent before it moves, which is what stops Asana's own trigger sending a second email; if the card can't be marked, the desk sends nothing and Asana's trigger does it, as before. Code: `requestDocs` and `sendDocsRequest` in `functions/_lib/deskwork.ts`.
 
 What still depends on Asana, so it can't be switched off yet: the website creates the Asana card first and fails the submission if it can't; the founder's upload link is tied to the card's id; and the cover sheet, quick look, underwriting memo and Viktor all post their results as comments on the card. Retiring Asana means moving those three onto the deal.
+
+### Deals added by hand
+
+Adding a deal on the desk gives it what a website application gets: a folder in the Souq Clients drive, an Asana card, and for Capital, Accelerator and 3PL the founder's private upload link. Capital and Accelerator also get a cover sheet a few minutes later. Nothing is emailed to the founder, no one is pinged in Slack, and there's no quick look, since there are no application answers to look at.
+
+- **Document upload page** on a deal (and on its request in the Capital tab) has **Copy upload link**, to send it yourself, and **Email it to them**, which sends the desk's email once and moves the deal to Documents requested.
+- **Dragging a card on the Capital tab** moves the request, like the buttons do. Dropping it on Docs requested asks first, then sets up whatever is missing and emails the upload link. Dropping on Approved or Money sent opens the request to enter the amount. The rules are in `artifacts/souq-capital/src/lib/capitalDrop.ts`.
+- **A deal without an upload page** (added before this, or Drive or Asana was down) has **Set up upload page**. It only makes what's missing, so it's safe to press again. Moving a deal to Documents requested sets it up first too.
+- **The page emails its code to the contact on the Asana card**, so changing the contact on the desk changes it on the card.
+- The card's first line links back to its deal. That's what stops Asana's "new card" message from adding the client a second time.
+
+Code: `functions/_lib/setup.ts`, and `setUpDeal` in `functions/_lib/deskwork.ts`.
 
 ### How it stays in step with Asana (until Asana is retired)
 
@@ -246,7 +258,7 @@ What still depends on Asana, so it can't be switched off yet: the website create
 - Moving a card in Asana moves the deal. A card made by hand in Asana shows up on the desk.
 - Every time the desk is opened it checks the Asana board and brings itself in line: column, "Waiting on", and (where the desk has none) assignee and due date. "Sync with Asana" in the More menu does the same on demand.
 - The desk's columns are Asana's, in the same order: New, Intro call, Documents requested, Diligence, Proposal, Live, Parked, Rejected (Asana's "Reject"), plus Signing once a deal reaches it.
-- Deals added on the desk by hand don't get an Asana card.
+- A deal added on the desk (by hand or from the Inbox) gets an Asana card too, in the matching column. See "Deals added by hand".
 
 Everything else on a deal (ask, deadline, owner, next step, notes) lives only on the desk.
 

@@ -389,6 +389,9 @@ export const SENT_MARK = "Upload link emailed to founder";
 /** The founder's private upload link, as it's written on a card. */
 export const uploadLinkFrom = (notes: string) => notes.match(/https?:\/\/[^\s/]+\/apply\/documents\?ref=[\w.-]+&t=[\w.-]+/)?.[0] ?? null;
 
+/** The desk deal a card was made for, when the desk made the card (see _lib/setup.ts). */
+export const deskDealFrom = (notes: string) => notes.match(/Added on the Deal Desk: \S+\/admin\?deal=([0-9a-f-]{36})/)?.[1] ?? null;
+
 /** Sets the upload link or the "documents requested" time. A null leaves that one as it is. */
 export async function setDealMeta(db: Db, id: string, meta: { upload_link?: string | null; docs_sent_at?: string | null }) {
   if (meta.upload_link) await db.prepare("UPDATE deals SET upload_link = ? WHERE id = ?").bind(meta.upload_link, id).run();
@@ -422,6 +425,13 @@ export async function syncCard(db: Db, card: AsanaCard, who: string, opts: { fol
   const notes = String(card.notes || "");
   const meta = { upload_link: uploadLinkFrom(notes), docs_sent_at: notes.includes(SENT_MARK) ? nowIso() : null };
   if (!existing) {
+    // A card the desk has just made for one of its own deals: tie the two together instead of adding the client twice.
+    // Asana can report the card before the desk has finished saving its id.
+    const ours = deskDealFrom(notes);
+    if (ours) {
+      await db.prepare("UPDATE deals SET asana_gid = ?, asana_url = ? WHERE id = ? AND asana_gid IS NULL").bind(card.gid, card.url ?? null, ours).run();
+      if (await db.prepare("SELECT id FROM deals WHERE asana_gid = ?").bind(card.gid).first()) return "unchanged";
+    }
     const { source, ...fromCard } = dealFromCard(card);
     // What the website already knows first-hand (the founder's own answers) beats what can be read back off the card.
     const known = Object.fromEntries(Object.entries(opts.extra || {}).filter(([, v]) => v != null && v !== "")) as DealInput;

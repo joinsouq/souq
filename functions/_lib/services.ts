@@ -268,6 +268,9 @@ const CF = {
   waitingOn: { gid: "1219702520498205", options: { Founder: "1219702520498206", Souq: "1219702520498207" } },
 } as const;
 
+/** The "Waiting on" field, for a card made from a deal that already knows whose move it is. */
+export const waitingOnField = (who: "Founder" | "Souq") => ({ [CF.waitingOn.gid]: CF.waitingOn.options[who] });
+
 export function customFieldsFrom(formId: string, a: Record<string, string | string[]>) {
   // New applications: which program, and it's Souq's move first.
   const out: Record<string, string | string[]> = { [CF.waitingOn.gid]: CF.waitingOn.options.Souq };

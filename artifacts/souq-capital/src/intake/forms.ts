@@ -738,9 +738,14 @@ export const docSlotsFor = (path: DocPath | string | undefined): DocSlot[] =>
   path === "3pl" ? THREEPL_SLOTS
     : path === "accelerator" ? DOC_SLOTS.filter((s) => !FUNDING_ONLY_SLOTS.includes(s.id)) : DOC_SLOTS;
 
-/** Works out the path from an Asana card's description ("Submitted ... via the website: <choice>"). */
+/**
+ * Works out the path from an Asana card's description ("Submitted ... via the website: <choice>").
+ * Cards made from the Deal Desk say it outright ("Upload page type: accelerator").
+ */
 export const docPathFromNotes = (notes: unknown): DocPath => {
   const n = String(notes || "");
+  const said = n.match(/^Upload page type: (funding|accelerator|3pl)$/m)?.[1];
+  if (said) return said as DocPath;
   if (n.includes(`via the website: ${FORMS["3pl-onboarding"].choice}`)) return "3pl";
   return n.includes(FORMS.accelerator.choice) ? "accelerator" : "funding";
 };

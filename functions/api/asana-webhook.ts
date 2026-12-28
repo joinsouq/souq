@@ -12,6 +12,7 @@
 import { docSlotsFor, docPathFromNotes } from "../../artifacts/souq-capital/src/intake/forms.js";
 import { ensureDocsRequestedSection, getTask, updateNotes, comment, setWaitingOn, cardFrom } from "../_lib/services.js";
 import { syncCard, type Db } from "../_lib/deals.js";
+import { HOLD_MARK } from "../_lib/setup.js";
 import { documentsRequest, sendEmail } from "../_lib/email.js";
 import { bindEnv } from "../_lib/env.js";
 import { enqueue } from "../_lib/jobs.js";
@@ -72,6 +73,7 @@ async function handleTask(gid: string) {
 
   const notes = String(task.notes || "");
   if (notes.includes(SENT_MARK)) return; // already sent once; moving it again doesn't resend
+  if (notes.includes(HOLD_MARK)) return; // the desk made this card in this column: someone sends the link from the desk
 
   const link = notes.match(/https?:\/\/\S+\/apply\/documents\?ref=\S+/)?.[0];
   if (!link) {

@@ -9,6 +9,7 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import SouqLogo from "@/components/SouqLogo";
 import "@/styles/admin.css";
+import { capitalDrop } from "@/lib/capitalDrop";
 
 // ---- Shapes (mirrors functions/_lib/deals.ts) --------------------------------
 
@@ -31,6 +32,8 @@ type Deal = {
   drive_url: string | null; created_at: string; updated_at: string;
   /** From the deals list: comments, open to-dos, and the soonest due to-do. */
   comments?: number; todos?: number; todo_due?: string | null;
+  /** The founder's private upload page, and when the desk emailed it to them. */
+  upload_link?: string | null; docs_sent_at?: string | null;
 };
 type DealEvent = { id: number; at: string; who: string; kind: "note" | "change" | "created"; text: string; edited_at?: string | null; pinned?: number; mentions?: string | null };
 type MailStatus = { ready: boolean; connected: boolean; reconnect?: boolean; synced_at?: string | null; inbox: number; team: { email: string; connected: boolean }[] };
@@ -48,6 +51,20 @@ const DOCS_SAID: Record<string, string> = {
   failed: " The upload link email didn't go out. Send it by hand.",
   asana: "",
 };
+type Setup = { status: "ready" | "closed" | "one-doc" | "outside" | "no-asana" | "failed"; made: string[] };
+/** Why a deal has no upload page after trying to set one up. */
+const SETUP_SAID: Record<Setup["status"], string> = {
+  ready: "",
+  closed: "This deal is closed. Reopen it first.",
+  "one-doc": "This deal links to one document, not a folder. Under Details, link their Drive folder or clear the link, then try again.",
+  outside: "Their linked folder isn't in the Souq Clients drive, so uploads can't go there. Move it there, or clear the link under Details to get a new one.",
+  "no-asana": "The Drive folder is there, but Asana isn't connected on this site and the upload page needs its card.",
+  failed: "Drive or Asana didn't answer. Try again: it carries on from where it stopped.",
+};
+/** The kinds of deal that get an upload page. */
+const UPLOAD_KINDS: Kind[] = ["capital", "accelerator", "3pl"];
+/** Moving this deal to Documents requested will email the founder. */
+const asksForDocs = (d: Deal) => !d.docs_sent_at && Boolean(d.asana_gid || (UPLOAD_KINDS.includes(d.kind) && d.contact_email));
 const NO_MAIL: MailStatus = { ready: false, connected: false, inbox: 0, team: [] };
 type Patch = Partial<Record<keyof Deal, string | number | null>>;
 type FieldErrors = Record<string, string>;
@@ -734,12 +751,18 @@ function Track({ status }: { status: CapStatus }) {
   );
 }
 
-function Capital({ me, deals, onOpenDeal, onAsk, onAuth }: { me: Me; deals: Deal[]; onOpenDeal: (id: string) => void; onAsk: (id: string) => void; onAuth: (clientId?: string) => void }) {
+function Capital({ me, deals, onOpenDeal, onAsk, onAuth, onDeal }: { me: Me; deals: Deal[]; onDeal: (d: Deal) => void; onOpenDeal: (id: string) => void; onAsk: (id: string) => void; onAuth: (clientId?: string) => void }) {
   const [data, setData] = useState<CapData | null>(null);
   const [error, setError] = useState("");
   const [openId, setOpenId] = useState<string | null>(null);
   const [adding, setAdding] = useState<CapSeed | null>(null);
   const [mode, setMode] = useState<"pipeline" | "clients" | "portfolio">("pipeline");
+  // Dragging a card to another column. One move at a time: a drop can email a founder, so it must not go twice.
+  const [dragging, setDragging] = useState<string | null>(null);
+  const [over, setOver] = useState<CapStatus | null>(null);
+  const [moving, setMoving] = useState<{ id: string; to: CapStatus } | null>(null);
+  const [startForm, setStartForm] = useState<"approve" | "sent" | null>(null);
+  const [said, setSaid] = useState("");
   const fail = useCallback((e: unknown) => { const err = e as ApiError; if (err.status === 401) onAuth(err.data?.clientId); else setError(err.data?.error || "That didn't go through. Try again."); }, [onAuth]);
   const load = useCallback(async () => { try { setData(await api<CapData>("capital")); setError(""); } catch (e) { fail(e); } }, [fail]);
   // Reload when the deals change too (a deal moved in its panel moves its request), so this never shows an old step.
@@ -765,6 +788,33 @@ function Capital({ me, deals, onOpenDeal, onAsk, onAuth }: { me: Me; deals: Deal
     { s: "sent", amount: t.sent.amount, count: t.sent.count },
   ];
   const flowTotal = flow.reduce((n, f) => n + f.amount, 0);
+
+  const show = (id: string, form: "approve" | "sent" | null = null) => { setStartForm(form); setOpenId(id); };
+
+  async function drop(to: CapStatus) {
+    const r = data?.requests.find((x) => x.id === dragging);
+    setOver(null); setDragging(null);
+    if (!r || moving) return;
+    const deal = deals.find((d) => d.id === r.deal_id);
+    const what = capitalDrop(r.status, to, {
+      company: r.company, kind: r.kind, canDecide: Boolean(data?.can_decide), linkSent: Boolean(deal?.docs_sent_at),
+      contactName: deal?.contact_name ?? null, contactEmail: deal?.contact_email ?? null,
+    });
+    if (!what) return;
+    setSaid(what.do === "no" ? what.say : "");
+    if (what.do === "no") return;
+    if (what.do === "form") return show(r.id, what.form);
+    if (what.do === "ask" && !window.confirm(what.say)) return;
+    setMoving({ id: r.id, to });
+    try {
+      const out = await api<{ docs?: string | null }>(`capital/${r.id}`, "PATCH", { status: to });
+      setSaid(`${r.company} moved to ${CAP_LABEL[to]}. ${out.docs ? CAP_DOCS_SAID[out.docs] || "" : ""}`.trim());
+      // The move can also move the deal, set up its upload page and mark the link as sent.
+      await api<{ deal: Deal }>(`deals/${r.deal_id}`).then((x) => onDeal(x.deal)).catch(() => {});
+      await load();
+    } catch (e) { fail(e); }
+    setMoving(null);
+  }
 
   async function skip(a: MoneyAsk) {
     try { await api("capital/skip", "POST", { mailbox: a.mailbox, thread_id: a.thread_id }); await load(); } catch (e) { fail(e); }
@@ -871,12 +921,22 @@ function Capital({ me, deals, onOpenDeal, onAsk, onAuth }: { me: Me; deals: Deal
       )}
 
       {mode === "pipeline" && (
+        <>
+        <p className="dd-small dd-muted dd-cap-hint">Drag a card to move it. Dropping one on Docs requested emails the founder their upload link, after asking you.</p>
+        {(moving || said) && <p className="dd-small dd-cap-said" role="status">{moving ? `Moving ${data.requests.find((r) => r.id === moving.id)?.company || "it"} to ${CAP_LABEL[moving.to]}…` : said}</p>}
         <div className="dd-cap-board">
           {CAP_STEPS.map((step) => {
-            const list = step === "sent" ? by("sent").filter(recent).reverse() : by(step);
+            const here = step === "sent" ? by("sent").filter(recent).reverse() : by(step);
+            // A card being moved sits in its new column while the server works.
+            const list = [...here.filter((r) => r.id !== moving?.id), ...(moving?.to === step ? data.requests.filter((r) => r.id === moving.id) : [])];
             const sum = list.reduce((n, r) => n + (capAmount(r) ?? 0), 0);
             return (
-              <section key={step} className={`dd-cap-col dd-cap-col-${step}`} aria-label={CAP_LABEL[step]}>
+              <section
+                key={step} className={`dd-cap-col dd-cap-col-${step}${over === step ? " dd-cap-col-over" : ""}`} aria-label={CAP_LABEL[step]}
+                onDragOver={(e) => { if (dragging) { e.preventDefault(); setOver(step); } }}
+                onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setOver((o) => (o === step ? null : o)); }}
+                onDrop={(e) => { e.preventDefault(); void drop(step); }}
+              >
                 <header>
                   <h2><span className={`dd-dot dd-flow-${step}`} />{CAP_LABEL[step]} <span className="dd-group-n">{list.length}</span></h2>
                   <p className="dd-small dd-muted">{sum ? `${usd(sum)} · ` : ""}{CAP_HINT[step]}</p>
@@ -884,10 +944,14 @@ function Capital({ me, deals, onOpenDeal, onAsk, onAuth }: { me: Me; deals: Deal
                 {list.map((r) => {
                   const late = (step === "requested" || step === "docs" || step === "diligence") && daysIn(r.updated_at) >= STALE_DAYS;
                   return (
-                    <button key={r.id} type="button" className={`dd-cap-card${step === "approved" ? " dd-cap-card-due" : ""}`} onClick={() => setOpenId(r.id)}>
+                    <article
+                      key={r.id} className={`dd-cap-card${step === "approved" ? " dd-cap-card-due" : ""}${dragging === r.id || moving?.id === r.id ? " dd-cap-card-drag" : ""}`}
+                      draggable={!moving} onDragStart={(e) => { e.dataTransfer.setData("text/plain", r.id); e.dataTransfer.effectAllowed = "move"; setDragging(r.id); }}
+                      onDragEnd={() => { setDragging(null); setOver(null); }} onClick={() => show(r.id)}
+                    >
                       <span className="dd-cap-card-top">
                         <Mono name={r.company} />
-                        <span className="dd-cap-card-who"><strong>{r.company}</strong><span className="dd-small dd-muted">{r.kind === "application" ? "First round" : "Draw"} · {PURPOSE_LABEL[r.purpose]}</span></span>
+                        <span className="dd-cap-card-who"><button type="button" className="dd-open" onClick={(e) => { e.stopPropagation(); show(r.id); }}>{r.company}</button><span className="dd-small dd-muted">{r.kind === "application" ? "First round" : "Draw"} · {PURPOSE_LABEL[r.purpose]}</span></span>
                         {asksFor.has(r.deal_id) && <span className="dd-cap-mail" title="New money ask in email">✉</span>}
                       </span>
                       <span className="dd-cap-what">{r.title}</span>
@@ -896,18 +960,19 @@ function Capital({ me, deals, onOpenDeal, onAsk, onAuth }: { me: Me; deals: Deal
                         <Track status={r.status} />
                         <span className={late ? "dd-small dd-late" : "dd-small dd-muted"}>{step === "sent" ? `Sent ${r.sent_on ? shortDate(r.sent_on) : ""}` : `${daysIn(r.updated_at)}d here`}</span>
                       </span>
-                    </button>
+                    </article>
                   );
                 })}
                 {list.length === 0 && (
                   <p className="dd-small dd-muted dd-cap-none">
-                    {step === "requested" && data.requests.length === 0 ? "New funding applications from the website land here on their own. Log anything else with New request." : "Nothing here."}
+                    {step === "requested" && data.requests.length === 0 ? "New funding applications from the website land here on their own. Log anything else with New request." : dragging ? "Drop here" : "Nothing here."}
                   </p>
                 )}
               </section>
             );
           })}
         </div>
+        </>
       )}
 
       {mode === "portfolio" && <Portfolio canDecide={data.can_decide} onDeal={onOpenDeal} onFail={fail} />}
@@ -932,7 +997,7 @@ function Capital({ me, deals, onOpenDeal, onAsk, onAuth }: { me: Me; deals: Deal
 
       {open && (
         <CapitalPanel
-          r={open} canDecide={data.can_decide} onClose={() => setOpenId(null)} onChanged={load} onFail={fail}
+          key={open.id} startForm={startForm} r={open} deal={deals.find((d) => d.id === open.deal_id)} onDeal={onDeal} onAuth={onAuth} canDecide={data.can_decide} onClose={() => { setOpenId(null); setStartForm(null); }} onChanged={load} onFail={fail}
           onOpenDeal={() => { setOpenId(null); onOpenDeal(open.deal_id); }} onAsk={() => { setOpenId(null); onAsk(open.deal_id); }}
         />
       )}
@@ -981,6 +1046,50 @@ function CapitalClients({ requests, asks, onOpen, onDeal }: { requests: CapReque
   );
 }
 
+/**
+ * The founder's private upload page: copy the link to send yourself, or have
+ * the desk email it. A deal without one gets it here, with its Drive folder and
+ * Asana card if those are missing too.
+ */
+function UploadPage({ deal, onDeal, onAuth }: { deal: Deal; onDeal: (d: Deal, r: { events: DealEvent[]; capital?: CapRequest[] }) => void; onAuth: () => void }) {
+  const [busy, setBusy] = useState<"" | "setup" | "send">("");
+  const [said, setSaid] = useState("");
+  if (!UPLOAD_KINDS.includes(deal.kind) || deal.stage === "passed" || deal.stage === "rejected") return null;
+  const canSend = !deal.docs_sent_at && deal.stage !== "live";
+
+  async function go(send: boolean) {
+    if (send && !window.confirm(`Email ${deal.contact_name || deal.company} (${deal.contact_email}) their document upload link?`)) return;
+    setBusy(send ? "send" : "setup"); setSaid("");
+    try {
+      const r = await api<{ deal: Deal; events: DealEvent[]; capital?: CapRequest[]; setup: Setup; docs: string | null }>(`deals/${deal.id}/upload-page`, "POST", { send });
+      onDeal(r.deal, r);
+      setSaid(SETUP_SAID[r.setup.status] || (send && r.docs ? CAP_DOCS_SAID[r.docs] || "" : ""));
+    } catch (e) { const err = e as ApiError; if (err.status === 401) onAuth(); else setSaid(err.message); }
+    setBusy("");
+  }
+
+  return (
+    <div className="dd-block">
+      <span className="dd-label">Document upload page</span>
+      <div className="dd-actions">
+        {deal.upload_link ? (
+          <button type="button" className="dd-btn" onClick={async () => setSaid((await copyText(deal.upload_link!)) ? "Link copied. Only paste it to them: it's their private page." : "Couldn't copy. Try again.")}>Copy upload link</button>
+        ) : (
+          <button type="button" className="dd-btn" onClick={() => go(false)} disabled={Boolean(busy)}>{busy === "setup" ? "Setting up…" : "Set up upload page"}</button>
+        )}
+        {deal.upload_link && canSend && deal.contact_email && <button type="button" className="dd-btn" onClick={() => go(true)} disabled={Boolean(busy)}>{busy === "send" ? "Sending…" : "Email it to them"}</button>}
+      </div>
+      <p className="dd-small dd-muted">
+        {!deal.upload_link ? "Makes their Drive folder, Asana card and private upload link. Nothing is emailed."
+          : !deal.contact_email ? "Add their contact email under Details before you send this. The page emails a code to that address."
+          : deal.docs_sent_at ? `Emailed to them ${when(deal.docs_sent_at)}.`
+          : `Not emailed from the desk yet. The page sends a code to ${deal.contact_email} to open it.`}
+      </p>
+      {said && <p className="dd-small" role="status">{said}</p>}
+    </div>
+  );
+}
+
 /** One request: what it is, where it stands, the next move, and the client's emails. */
 /** What moving a request did beyond the request itself, in plain words. */
 const CAP_DOCS_SAID: Record<string, string> = {
@@ -993,11 +1102,14 @@ const CAP_DOCS_SAID: Record<string, string> = {
   failed: "The upload link email didn't go through. Try again, or send it from the deal.",
 };
 
-function CapitalPanel({ r, canDecide, onClose, onChanged, onFail, onOpenDeal, onAsk }: {
+function CapitalPanel({ r, startForm = null, deal, canDecide, onClose, onChanged, onFail, onOpenDeal, onAsk, onDeal, onAuth }: {
+  deal?: Deal; onDeal: (d: Deal) => void; onAuth: () => void;
+  /** Opens straight on this form, when a card was dropped on a column that needs an amount. */
+  startForm?: "approve" | "sent" | null;
   r: CapRequest; canDecide: boolean; onClose: () => void; onChanged: () => Promise<void> | void; onFail: (e: unknown) => void; onOpenDeal: () => void; onAsk: () => void;
 }) {
-  const [form, setForm] = useState<null | "approve" | "decline" | "sent" | "edit">(null);
-  const [f, setF] = useState({ amount_approved: "", decline_reason: "", amount_sent: "", sent_on: today(), title: r.title, amount: r.amount == null ? "" : String(r.amount), purpose: r.purpose, sheet_url: r.sheet_url || "", notes: r.notes || "" });
+  const [form, setForm] = useState<null | "approve" | "decline" | "sent" | "edit">(startForm);
+  const [f, setF] = useState({ amount_approved: String(r.amount_approved ?? r.amount ?? ""), decline_reason: "", amount_sent: String(r.amount_sent ?? r.amount_approved ?? ""), sent_on: today(), title: r.title, amount: r.amount == null ? "" : String(r.amount), purpose: r.purpose, sheet_url: r.sheet_url || "", notes: r.notes || "" });
   const [errors, setErrors] = useState<FieldErrors>({});
   const [busy, setBusy] = useState(false);
   const [emails, setEmails] = useState<ClientEmail[] | null>(null);
@@ -1016,6 +1128,8 @@ function CapitalPanel({ r, canDecide, onClose, onChanged, onFail, onOpenDeal, on
       const out = await api<{ docs?: string | null; asana?: string | null }>(`capital/${r.id}`, "PATCH", patch);
       setForm(null);
       setSaid([out.docs ? CAP_DOCS_SAID[out.docs] || "" : "", out.asana === "updated" ? "The deal and its Asana card moved too." : ""].filter(Boolean).join(" "));
+      // Moving a request can move its deal, set up its upload page and email the founder: show the deal as it is now.
+      if (deal && patch.status) await api<{ deal: Deal }>(`deals/${deal.id}`).then((x) => onDeal(x.deal)).catch(() => {});
       await onChanged();
     }
     catch (e) { const err = e as ApiError; if (err.status === 400 && err.data?.errors) setErrors(err.data.errors); else onFail(e); }
@@ -1068,6 +1182,7 @@ function CapitalPanel({ r, canDecide, onClose, onChanged, onFail, onOpenDeal, on
         )}
         {said && <p className="dd-small dd-cap-said" role="status">{said}</p>}
         {r.status === "docs" && form === null && <p className="dd-small dd-muted">When they press "Send to Souq" on their upload page, this moves to due diligence and Claude drafts the underwriting on its own.</p>}
+        {deal && form === null && (r.status === "requested" || r.status === "docs") && <UploadPage key={deal.id} deal={deal} onDeal={(d) => { onDeal(d); void onChanged(); }} onAuth={onAuth} />}
         {locked && form === null && r.status !== "sent" && r.status !== "declined" && <p className="dd-small dd-muted">Approving, declining and marking money sent are for the capital approvers.</p>}
 
         {form === "approve" && (
@@ -2003,7 +2118,7 @@ function Desk({ me, onSignedOut, theme, onTheme }: { me: Me; onSignedOut: () => 
   /** Moves a deal to another column. */
   function move(d: Deal, to: Stage) {
     // While Asana is in use, moving a card to "Documents requested" emails the founder their upload link.
-    if (to === "documents" && d.asana_gid && !window.confirm(`Moving ${d.company} to Documents requested emails the founder their document upload link. Send it now?`)) return;
+    if (to === "documents" && asksForDocs(d) && !window.confirm(`Moving ${d.company} to Documents requested emails the founder their document upload link. Send it now?`)) return;
     change(d, { stage: to }, `moved to ${STAGE_LABEL[to]}`);
   }
   function undoLast() {
@@ -2205,7 +2320,7 @@ function Desk({ me, onSignedOut, theme, onTheme }: { me: Me; onSignedOut: () => 
         )}
 
         {deals && view === "capital" && (
-          <Capital me={me} deals={deals} onOpenDeal={(id) => openDeal(id)} onAsk={(id) => { setAskAbout(id); setView("ask"); }} onAuth={onSignedOut} />
+          <Capital me={me} deals={deals} onDeal={put} onOpenDeal={(id) => openDeal(id)} onAsk={(id) => { setAskAbout(id); setView("ask"); }} onAuth={onSignedOut} />
         )}
 
         {deals && view === "ask" && (
@@ -2703,7 +2818,7 @@ function DealPanel({ id, me, ids, autoDraft, mailOn, onGo, onClose, onSaved, onA
     if (!deal || stage === deal.stage) return;
     if (stage === "passed" || stage === "rejected") { setPassing(stage); setPassRevisit(""); setPassWhy(""); return; }
     // While Asana is in use, moving a card to "Documents requested" emails the founder their upload link.
-    if (stage === "documents" && deal.asana_gid && !window.confirm("Moving this deal to Documents emails the founder their document upload link. Send it now?")) return;
+    if (stage === "documents" && asksForDocs(deal) && !window.confirm("Moving this deal to Documents emails the founder their document upload link. Send it now?")) return;
     setPassing(null);
     save({ stage });
   }
@@ -2844,6 +2959,8 @@ function DealPanel({ id, me, ids, autoDraft, mailOn, onGo, onClose, onSaved, onA
               </form>
             )}
           </div>
+
+          <UploadPage key={deal.id} deal={deal} onAuth={onAuth} onDeal={(d, r) => { setDeal(d); setEvents(r.events); if (r.capital) setCapital(r.capital); onSaved(d); }} />
 
           {capital.filter((c) => c.status !== "sent" && c.status !== "declined").map((c) => (
             <div key={c.id} className="dd-capstrip">
@@ -3115,9 +3232,10 @@ function AddDeal({ me, deals, seed, start, onClose, onAdded, onOpen, onAuth }: {
           <Field label="Contact email" error={errors.contact_email}><input className="dd-input" type="email" value={f.contact_email} onChange={set("contact_email")} /></Field>
         </div>
         <div className="dd-actions">
-          <button type="submit" className="dd-btn dd-btn-primary" disabled={saving || !f.company.trim()}>{saving ? "Adding…" : "Add deal"}</button>
+          <button type="submit" className="dd-btn dd-btn-primary" disabled={saving || !f.company.trim()}>{saving ? "Adding and setting up…" : "Add deal"}</button>
           <button type="button" className="dd-link" onClick={onClose}>Cancel</button>
         </div>
+        <p className="dd-small dd-muted">Adding it also makes their Drive folder and Asana card{UPLOAD_KINDS.includes(f.kind as Kind) ? ", and the private link where they upload documents" : ""}. Nothing is emailed to them.</p>
       </form>
     </Panel>
   );

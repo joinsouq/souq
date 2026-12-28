@@ -466,10 +466,14 @@ button.dd-ball:hover { border-color: var(--dd-line); background: var(--dd-raise)
 .dd-cap-card { display: grid; gap: .45rem; width: 100%; padding: .85rem .9rem .8rem; border: 1px solid var(--dd-line); border-radius: 14px; background: var(--dd-panel); color: inherit; font: inherit; text-align: left; cursor: pointer;
   box-shadow: 0 1px 2px rgb(0 0 0 / .06); transition: transform .12s ease, box-shadow .12s ease, border-color .12s ease; }
 .dd-cap-card:hover { transform: translateY(-1px); border-color: color-mix(in oklab, var(--dd-muted) 60%, var(--dd-line)); box-shadow: 0 6px 18px rgb(0 0 0 / .1); }
+.dd-cap-card-drag { opacity: .45; }
+.dd-cap-col-over { outline: 2px solid var(--souq-coral); outline-offset: -2px; background: color-mix(in oklab, var(--souq-coral) 10%, var(--dd-raise)); }
+.dd-cap-hint { margin: 0 0 -.35rem; }
 .dd-cap-card-due { box-shadow: inset 3px 0 0 var(--cap-due), 0 1px 2px rgb(0 0 0 / .06); }
 .dd-cap-card-top { display: flex; align-items: center; gap: .6rem; min-width: 0; }
 .dd-cap-card-who { display: grid; min-width: 0; }
-.dd-cap-card-who strong { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dd-cap-card:hover .dd-open { text-decoration: underline; text-underline-offset: 3px; }
+.dd-cap-card-who strong, .dd-cap-card-who .dd-open { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dd-cap-mail { margin-left: auto; padding: .05rem .4rem; border-radius: 999px; background: color-mix(in oklab, var(--souq-coral) 18%, transparent); color: var(--souq-coral); font-size: 12px; }
 h3 .dd-cap-mail { margin-left: .5rem; vertical-align: 2px; }
 .dd-cap-what { font-size: 13.5px; color: var(--dd-muted); overflow-wrap: anywhere; }

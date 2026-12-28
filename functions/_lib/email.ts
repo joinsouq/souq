@@ -9,11 +9,15 @@
 
 import type { PathId } from "../../artifacts/souq-capital/src/intake/forms.js";
 
-type Email = { to: string; subject: string; paragraphs: string[] };
+type Email = { to: string; subject: string; paragraphs: string[]; footer?: string };
+
+const FORM_FOOTER = "You're getting this because you filled out a form at joinsouq.com.";
+/** For the document emails: a client added on the Deal Desk never filled out a form. */
+const CLIENT_FOOTER = "You're getting this because you've been in touch with Souq (joinsouq.com).";
 
 const SIGN_OFF = "The Souq team";
 
-export async function sendEmail({ to, subject, paragraphs }: Email): Promise<void> {
+export async function sendEmail({ to, subject, paragraphs, footer }: Email): Promise<void> {
   const key = process.env.RESEND_API_KEY;
   if (!key) return; // email not set up yet: skip quietly
   const text = [...paragraphs, SIGN_OFF].join("\n\n");
@@ -26,7 +30,7 @@ export async function sendEmail({ to, subject, paragraphs }: Email): Promise<voi
       reply_to: process.env.EMAIL_REPLY_TO || undefined,
       subject,
       text,
-      html: toHtml(paragraphs),
+      html: toHtml(paragraphs, footer),
     }),
   });
   if (!res.ok) throw new Error(`Resend ${res.status}: ${await res.text()}`);
@@ -34,7 +38,7 @@ export async function sendEmail({ to, subject, paragraphs }: Email): Promise<voi
 
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
-function toHtml(paragraphs: string[]): string {
+function toHtml(paragraphs: string[], footer = FORM_FOOTER): string {
   const body = paragraphs
     .map((p) => {
       // Lines starting with "• " become a list.
@@ -50,11 +54,14 @@ function toHtml(paragraphs: string[]): string {
 <p style="margin:0 0 28px;font-size:20px;font-weight:600;letter-spacing:-0.02em">Souq</p>
 ${body}
 <p style="margin:24px 0 0">${SIGN_OFF}</p>
-<p style="margin:32px 0 0;font-size:12px;color:#888888">You're getting this because you filled out a form at joinsouq.com.</p>
+<p style="margin:32px 0 0;font-size:12px;color:#888888">${footer}</p>
 </div></body></html>`;
 }
 
-const firstName = (name: string) => name.trim().split(/\s+/)[0] || "there";
+/** What to call someone: the name they go by when it's in quotes (Muhammad "Mojo" Joyo), else their first name. */
+const firstName = (name: string) => name.match(/["\u201C]([^"\u201D]+)["\u201D]/)?.[1].trim() || name.trim().split(/\s+/)[0] || "there";
+/** Ends a sentence after a company name without doubling the period in names like "Acme Co." */
+const endStop = (s: string) => (s.endsWith(".") ? s : `${s}.`);
 
 /** The "we got it" email for each website form. */
 export function confirmationFor(path: PathId, a: Record<string, string | string[]>, opts: { bookingUrl?: string; uploadUrl?: string } = {}): Email | null {
@@ -71,7 +78,7 @@ export function confirmationFor(path: PathId, a: Record<string, string | string[
         subject: "We received your Souq Capital application",
         paragraphs: [
           hi,
-          `Thanks for applying for funding from Souq Capital${company ? ` for ${company}` : ""}. Your application came through.`,
+          `Thanks for applying for funding from Souq Capital${company ? ` for ${endStop(company)}` : "."} Your application came through.`,
           "Here's what happens next:",
           "• We review every application and reply within a few business days.\n• If it looks like a fit, we'll email you to set up an intro call.\n• After the call, we'll send a proposal, then a private link where you can upload a short list of documents.",
           reply,
@@ -83,7 +90,7 @@ export function confirmationFor(path: PathId, a: Record<string, string | string[
         subject: "We received your Souq Accelerator application",
         paragraphs: [
           hi,
-          `Thanks for applying to the Souq Accelerator${company ? ` with ${company}` : ""}. Your application came through.`,
+          `Thanks for applying to the Souq Accelerator${company ? ` with ${endStop(company)}` : "."} Your application came through.`,
           "We work with a small group of brands at a time, so we read every application closely. If it looks like a fit, we'll reach out to set up a conversation, and after that we'll send a private link where you can upload a short list of documents.",
           reply,
         ],
@@ -143,7 +150,7 @@ export function confirmationFor(path: PathId, a: Record<string, string | string[
         subject: "We received your Souq 3PL intake",
         paragraphs: [
           hi,
-          `Thanks for sending your 3PL intake${company ? ` for ${company}` : ""}. It came through.`,
+          `Thanks for sending your 3PL intake${company ? ` for ${endStop(company)}` : "."} It came through.`,
           "The fulfillment team will follow up within 1 to 2 business days with your proposal.",
           opts.uploadUrl
             ? `Next, upload your product list (SKU, name, size and weight) here. If you have them, add the last 3 months of shipments and your carrier rate card too, and we'll run a shipping cost comparison. It's private to you, and we'll email you a code to open it:\n${opts.uploadUrl}`
@@ -157,7 +164,7 @@ export function confirmationFor(path: PathId, a: Record<string, string | string[
 /** Sent when a founder finishes the document upload page. */
 export function documentsReceived(opts: { to: string; name: string; company: string; missing: string[]; link: string }): Email {
   const hi = `Hi ${firstName(opts.name)},`;
-  const paragraphs = [hi, `Thanks, we received the documents and details${opts.company ? ` for ${opts.company}` : ""}.`];
+  const paragraphs = [hi, `Thanks, we received the documents and details${opts.company ? ` for ${endStop(opts.company)}` : "."}`];
   if (opts.missing.length) {
     paragraphs.push(
       "We still need these before we can finish the review:",
@@ -168,17 +175,18 @@ export function documentsReceived(opts: { to: string; name: string; company: str
     paragraphs.push("That's everything we need. The team will review it and come back to you with next steps.");
   }
   paragraphs.push("If you have a question, just reply to this email.");
-  return { to: opts.to, subject: "We received your documents", paragraphs };
+  return { to: opts.to, footer: CLIENT_FOOTER, subject: "We received your documents", paragraphs };
 }
 
 /** Sent automatically when a funding card moves to "Documents requested". */
 export function documentsRequest(opts: { to: string; name: string; company: string; link: string; needed: string[] }): Email {
   return {
     to: opts.to,
+    footer: CLIENT_FOOTER,
     subject: "Next step: your documents for Souq",
     paragraphs: [
       `Hi ${firstName(opts.name)},`,
-      `Thanks for taking the time to talk${opts.company ? ` about ${opts.company}` : ""}. The next step is a short list of documents so we can finish our review.`,
+      `Thanks for taking the time to talk${opts.company ? ` about ${endStop(opts.company)}` : "."} The next step is a short list of documents so we can finish our review.`,
       opts.needed.map((n) => `• ${n}`).join("\n"),
       `Upload them here. It's private to you, and we'll email you a code to open it:\n${opts.link}`,
       "You can upload in more than one sitting. If you have a question, just reply to this email.",
@@ -190,6 +198,7 @@ export function documentsRequest(opts: { to: string; name: string; company: stri
 export function drawDocumentsRequest(opts: { to: string; name: string; company: string; link: string; what: string; needed: string[] }): Email {
   return {
     to: opts.to,
+    footer: CLIENT_FOOTER,
     subject: "Documents for your next Souq funding",
     paragraphs: [
       `Hi ${firstName(opts.name)},`,
@@ -205,6 +214,7 @@ export function drawDocumentsRequest(opts: { to: string; name: string; company: 
 export function accessCode(opts: { to: string; name: string; code: string }): Email {
   return {
     to: opts.to,
+    footer: CLIENT_FOOTER,
     subject: `Your Souq code: ${opts.code.slice(0, 4)} ${opts.code.slice(4)}`,
     paragraphs: [
       `Hi ${firstName(opts.name)},`,

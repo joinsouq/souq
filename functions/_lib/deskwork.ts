@@ -2,7 +2,12 @@
 // API (someone pressed a button) and the hourly background check both come here.
 
 import { docSlotsFor } from "../../artifacts/souq-capital/src/intake/forms.js";
-import { askClaude, askClaudeChat, moveTo, setWaitingOn, sectionForStage, getTask, updateNotes, comment, taskComments, listTree, fileMeta, searchFolders, folderUrl } from "./services.js";
+import {
+  askClaude, askClaudeChat, moveTo, setWaitingOn, sectionForStage, getTask, updateNotes, comment, taskComments, listTree, fileMeta, searchFolders, folderUrl,
+  createFolder, createTask, saveDoc, customFieldsFrom, waitingOnField, threePlOwner, sign,
+} from "./services.js";
+import type { Job } from "./jobs.js";
+import { setUpClient, setupSaid, dealRecord, uploadPathFor, withContact, HOLD_MARK, type SetupResult } from "./setup.js";
 import { documentsRequest, drawDocumentsRequest, sendEmail } from "./email.js";
 import { filesToBlocks, type Block } from "./underwrite.js";
 import { dealStageFor, type CapitalRequest } from "./capital.js";
@@ -35,6 +40,69 @@ export async function mirrorToAsana(db: Db, deal: { id: string; asana_gid: strin
   }
 }
 
+// ---- Setting up a client added on the desk --------------------------------------------------
+
+/** What setting a client up needs from the request: the site's address, for the links, and the jobs queue. */
+export type SetupContext = { origin: string; enqueue: (job: Job) => Promise<void> };
+
+/**
+ * Gives a deal added by hand what a website application gets: a Drive folder, an Asana card and the
+ * founder's upload link, plus the cover sheet for Capital and Accelerator. Safe to run again: it only makes
+ * what's missing. Emails nobody.
+ */
+export async function setUpDeal(db: Db, dealId: string, who: string, ctx: SetupContext): Promise<{ deal: Deal; setup: SetupResult }> {
+  const setup = await setUpClient(db, dealId, {
+    asana: asanaOn(),
+    createFolder: (name) => createFolder(name),
+    folderUsable: async (id) => {
+      const f = (await fileMeta(id, "id,name,mimeType,driveId")) as { mimeType?: string; driveId?: string } | null;
+      return f?.mimeType === "application/vnd.google-apps.folder" && f.driveId === process.env.GOOGLE_DRIVE_ID;
+    },
+    saveDoc,
+    createCard: async (c) => createTask({
+      name: c.name, notes: c.notes, section: await sectionForStage(c.stage),
+      customFields: { ...customFieldsFrom(uploadPathFor(c.kind) || (c.kind === "services" ? "service" : "talk"), {}), ...waitingOnField(c.ball === "them" ? "Founder" : "Souq") },
+      assignee: c.kind === "3pl" ? threePlOwner().asanaId : undefined,
+    }),
+    cardNotes: async (gid) => String(((await getTask(gid)) as { notes?: string }).notes || ""),
+    updateNotes,
+    uploadLink: (ref) => `${ctx.origin}/apply/documents?ref=${ref}&t=${sign(ref)}`,
+    deskLink: (id) => `${ctx.origin}/admin?deal=${id}`,
+  });
+  const said = setupSaid(setup.made);
+  if (said) await logEvent(db, dealId, who, said).catch(() => {});
+  const { deal } = await getDeal(db, dealId);
+  const path = uploadPathFor(deal.kind);
+  if (setup.made.includes("card") && setup.folderId && deal.asana_gid && (path === "funding" || path === "accelerator")) {
+    await ctx.enqueue({ kind: "coverSheet", taskGid: deal.asana_gid, folderId: setup.folderId, company: deal.company, path, applicationText: dealRecord(deal), answers: {} })
+      .catch((e) => console.error("setup: cover sheet not queued", dealId, e));
+  }
+  return { deal, setup };
+}
+
+/** The upload page emails its code to the contact on the card, so a contact changed on the desk is changed there too. */
+export async function mirrorContact(db: Db, deal: Deal, changed: string[]) {
+  if (!deal.asana_gid || !asanaOn() || !deal.contact_email || !(changed.includes("contact_name") || changed.includes("contact_email"))) return;
+  try {
+    const notes = String(((await getTask(deal.asana_gid)) as { notes?: string }).notes || "");
+    const next = withContact(notes, deal);
+    if (next !== notes) await updateNotes(deal.asana_gid, next);
+  } catch (e) {
+    console.error("contact mirror failed", deal.id, e);
+    await logEvent(db, deal.id, "Deal Desk", "Couldn't update the contact on the Asana card. Their upload page still sends its code to the old address: change it on the card.").catch(() => {});
+  }
+}
+
+/** Emails a founder their upload link, setting up their upload page first when the deal doesn't have one. */
+export async function requestDocs(db: Db, deal: Deal, who: string, ctx: SetupContext): Promise<string> {
+  if (deal.docs_sent_at) return "sent";
+  if (!uploadPathFor(deal.kind)) return sendDocsRequest(db, deal, who);
+  // No address to send to. A website application's card may still have it, so that one gets its turn, as before.
+  if (!deal.contact_email) return deal.asana_gid && deal.upload_link ? sendDocsRequest(db, deal, who) : "no-email";
+  const ready = deal.upload_link ? deal : (await setUpDeal(db, deal.id, who, ctx)).deal;
+  return ready.upload_link ? sendDocsRequest(db, ready, who) : "no-link";
+}
+
 // ---- Asking a founder for their documents ------------------------------------------------
 
 /**
@@ -62,7 +130,7 @@ export async function sendDocsRequest(db: Db, deal: Deal, who: string): Promise<
     try {
       cardNotes = String(((await getTask(card)) as { notes?: string }).notes || "");
       if (cardNotes.includes(SENT_MARK)) { await setDealMeta(db, deal.id, { docs_sent_at: new Date().toISOString() }); return "sent"; }
-      await updateNotes(card, `${cardNotes}\n\n${SENT_MARK}: ${plan.to}, ${when} ET (from the Deal Desk)`);
+      await updateNotes(card, `${cardNotes.replace(HOLD_MARK, "").trimEnd()}\n\n${SENT_MARK}: ${plan.to}, ${when} ET (from the Deal Desk)`);
     } catch (e) {
       console.error("docs request: couldn't mark the card, leaving it to Asana", deal.id, e);
       return "asana";
@@ -99,16 +167,20 @@ export async function sendDocsRequest(db: Db, deal: Deal, who: string): Promise<
  * - a draw on a brand already funded leaves the deal and card where they are. Docs requested emails the
  *   founder the same private upload page, for this request.
  */
-export async function capitalMoved(db: Db, before: CapitalRequest, r: CapitalRequest, who: string): Promise<{ docs: string | null; asana: string | null }> {
+export async function capitalMoved(db: Db, before: CapitalRequest, r: CapitalRequest, who: string, ctx: SetupContext): Promise<{ docs: string | null; asana: string | null }> {
   if (before.status === r.status) return { docs: null, asana: null };
   const { deal } = await getDeal(db, r.deal_id);
   const stage = dealStageFor(r, deal.stage);
   if (stage) {
     const { deal: moved, changed } = await updateDeal(db, deal.id, { stage: stage as Deal["stage"] }, who);
-    const docs = changed.includes("stage") && moved.stage === "documents" ? await sendDocsRequest(db, moved, who) : null;
+    const docs = changed.includes("stage") && moved.stage === "documents" ? await requestDocs(db, moved, who, ctx) : null;
     return { docs, asana: await mirrorToAsana(db, moved, changed) };
   }
-  if (r.status === "docs" && r.kind === "draw") return { docs: await sendDrawDocs(db, deal, r, who), asana: null };
+  if (r.status === "docs" && r.kind === "draw") {
+    // A brand funded before the upload page existed gets one now.
+    const ready = deal.upload_link || !deal.contact_email ? deal : (await setUpDeal(db, deal.id, who, ctx)).deal;
+    return { docs: await sendDrawDocs(db, ready, r, who), asana: null };
+  }
   return { docs: null, asana: null };
 }
 
@@ -155,7 +227,8 @@ export async function checkMail(db: Db, mail: MailConfig, box: Mailbox, me: stri
   for (const l of r.learned) {
     const deal = deals.find((d) => d.id === l.dealId);
     if (!deal || deal.contact_email) continue;
-    await updateDeal(db, deal.id, { contact_email: l.email, ...(deal.contact_name || !l.name ? {} : { contact_name: l.name }) }, "Email");
+    const learned = await updateDeal(db, deal.id, { contact_email: l.email, ...(deal.contact_name || !l.name ? {} : { contact_name: l.name }) }, "Email");
+    await mirrorContact(db, learned.deal, learned.changed);
     deal.contact_email = l.email;
   }
   // Claude reads the text of this person's recent emails. Two jobs, a few threads per call so no answer is cut short:

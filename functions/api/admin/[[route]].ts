@@ -7,6 +7,8 @@
 //   POST  deals              add a deal
 //   GET   deals/:id          one deal with its history
 //   PATCH deals/:id          change a deal
+//   POST  deals/:id/upload-page  set up their Drive folder, Asana card and upload link, whichever are missing
+//                            (body { send: true } also emails the founder the link, once)
 //   POST  deals/:id/notes    add a note
 //   POST  deals/:id/draft    Claude drafts a follow-up email (shown, never sent)
 //   GET   gmail/start        begin connecting the signed-in person's Gmail
@@ -44,8 +46,9 @@
 import { bindEnv } from "../../_lib/env.js";
 import { adminList, isAdmin, verifyGoogleToken, newSession, readSession, cookieFrom, sessionCookie } from "../../_lib/adminAuth.js";
 import { listDeals, getDeal, createDeal, updateDeal, addNote, logEvent, syncCard, cleanInput, draftPrompt, parseDraft, DealError, type Db } from "../../_lib/deals.js";
-import { listPipelineCards, askClaude, askClaudeChat, getTask, taskComments, saveDoc } from "../../_lib/services.js";
-import { mirrorToAsana, sendDocsRequest, capitalMoved, checkMail, checkCalls, callsOn, addCallNotes, filesFor, folderCandidates, suggestFor } from "../../_lib/deskwork.js";
+import { listPipelineCards, askClaude, askClaudeChat, getTask, taskComments, saveDoc, siteOrigin } from "../../_lib/services.js";
+import { enqueue } from "../../_lib/jobs.js";
+import { mirrorToAsana, mirrorContact, requestDocs, setUpDeal, capitalMoved, type SetupContext, checkMail, checkCalls, callsOn, addCallNotes, filesFor, folderCandidates, suggestFor } from "../../_lib/deskwork.js";
 import { listOpenFollowups, listDealFollowups, doneFollowup } from "../../_lib/calls.js";
 import { docSlotsFor } from "../../../artifacts/souq-capital/src/intake/forms.js";
 import { TeamworkError, addComment, editComment, deleteComment, pinComment, mentionsFor, dealTodos, addTodo, updateTodo, deleteTodo, todosFor, activityCounts } from "../../_lib/teamwork.js";
@@ -63,7 +66,7 @@ type Env = { DB?: Db; GOOGLE_CLIENT_ID?: string; GOOGLE_CLIENT_SECRET?: string; 
 const json = (status: number, body: unknown, headers: Record<string, string> = {}) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", "cache-control": "no-store", ...headers } });
 
-export const onRequest: PagesFunction<Env> = async ({ request, env, params }) => {
+export const onRequest: PagesFunction<Env> = async ({ request, env, params, waitUntil }) => {
   bindEnv(env);
   const route = ([] as string[]).concat(params.route || []);
   const [head, id, tail] = route;
@@ -78,6 +81,8 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
   }
 
   const secret = env.INTAKE_SECRET || "";
+  // For giving a deal its Drive folder, Asana card and upload link (see setUpDeal).
+  const ctx: SetupContext = { origin: siteOrigin(request.headers), enqueue: (job) => enqueue(env, waitUntil, job) };
   const team = adminList(env.ADMIN_EMAILS);
   const missing = [!env.GOOGLE_CLIENT_ID && "GOOGLE_CLIENT_ID", !team.length && "ADMIN_EMAILS", !secret && "INTAKE_SECRET", !env.DB && "the souq-deals database (DB)"].filter(Boolean);
 
@@ -151,6 +156,9 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
         if (deal.kind === "capital" && !["live", "passed", "rejected"].includes(deal.stage)) {
           await createRequest(db, { deal_id: deal.id, kind: "application", amount: deal.amount, title: deal.ask || "Funding application" }, me).catch((e) => console.error("capital request add failed", e));
         }
+        // The same start a website application gets: Drive folder, Asana card, upload link. The deal is already saved, so
+        // if Drive or Asana is down it still stands, and the deal shows a button to try again.
+        if (!["live", "passed", "rejected"].includes(deal.stage)) return json(201, await setUpDeal(db, deal.id, me, ctx));
         return json(201, { deal });
       }
     }
@@ -160,10 +168,25 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
         const { deal, changed } = await updateDeal(db, id, cleanInput(body, team), me);
         // Into "Documents requested": the founder is emailed their upload link, once. The desk sends it itself when it
         // can, and marks the Asana card before the card moves so the card's own trigger doesn't send a second one.
-        const docs = changed.includes("stage") && deal.stage === "documents" ? await sendDocsRequest(db, deal, me) : null;
+        const docs = changed.includes("stage") && deal.stage === "documents" ? await requestDocs(db, deal, me, ctx) : null;
         const asana = await mirrorToAsana(db, deal, changed);
+        await mirrorContact(db, deal, changed);
         return json(200, { ...(await getDeal(db, id)), threads: await dealThreads(db, id, me), followups: await dealTodos(db, id), capital: await listDealRequests(db, id).catch(() => []), asana, docs });
       }
+    }
+    if (head === "deals" && id && tail === "upload-page" && method === "POST") {
+      let docs: string | null = null;
+      const { setup } = await setUpDeal(db, id, me, ctx);
+      if (body.send === true) {
+        // Sending it is what "Documents requested" means, so a deal that isn't that far yet moves there.
+        const { deal } = await getDeal(db, id);
+        if (deal.upload_link && deal.contact_email && (deal.stage === "new" || deal.stage === "intro")) {
+          const moved = await updateDeal(db, id, { stage: "documents" }, me);
+          docs = await requestDocs(db, moved.deal, me, ctx);
+          await mirrorToAsana(db, moved.deal, moved.changed);
+        } else docs = await requestDocs(db, deal, me, ctx);
+      }
+      return json(200, { ...(await getDeal(db, id)), capital: await listDealRequests(db, id).catch(() => []), setup, docs });
     }
     // ---- Comments and to-dos on a deal ----
     //   POST   deals/:id/notes              a comment (@mentions a teammate by first name)
@@ -238,7 +261,7 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
         const before = await db.prepare("SELECT * FROM capital_requests WHERE id = ?").bind(id).first<CapitalRequest>();
         const request = await updateRequest(db, id, body, me, approvers);
         // A first application brings its deal, Asana card and founder email along; a draw emails its own upload request.
-        const sync = before ? await capitalMoved(db, before, request, me).catch((e) => { console.error("capital sync failed", id, e); return { docs: "failed", asana: null }; }) : { docs: null, asana: null };
+        const sync = before ? await capitalMoved(db, before, request, me, ctx).catch((e) => { console.error("capital sync failed", id, e); return { docs: "failed", asana: null }; }) : { docs: null, asana: null };
         return json(200, { request, ...sync });
       }
     }
@@ -448,14 +471,18 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
           // Only your own mail, and checked first so a refused request never leaves a stray deal behind.
           if (!(await ownsThread(db, me, id))) return json(404, { error: "That email isn't in your Inbox any more." });
           let dealId = String(body.deal_id || "");
+          const isNew = !dealId;
           if (dealId) await getDeal(db, dealId);
           else dealId = (await createDeal(db, cleanInput(body.deal, team), me, { source: "email" })).id;
           const row = await linkThread(db, me, id, dealId);
           // A deal with no contact yet takes the email's sender as its contact, so their next email links itself.
           const linked = (await getDeal(db, dealId)).deal;
           if (!linked.contact_email && row.from_email) {
-            await updateDeal(db, dealId, { contact_email: row.from_email, ...(linked.contact_name || !row.from_name ? {} : { contact_name: row.from_name }) }, me);
+            const learned = await updateDeal(db, dealId, { contact_email: row.from_email, ...(linked.contact_name || !row.from_name ? {} : { contact_name: row.from_name }) }, me);
+            await mirrorContact(db, learned.deal, learned.changed);
           }
+          // A new deal gets its Drive folder, Asana card and upload link, now that its contact is known.
+          if (isNew && !["live", "passed", "rejected"].includes(linked.stage)) await setUpDeal(db, dealId, me, ctx);
           return json(201, await getDeal(db, dealId));
         }
       } catch (e) {
